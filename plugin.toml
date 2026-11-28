@@ -1,4 +1,4 @@
-id = "mybatis-helper"
+id = "allon2.mybatis-helper"
 name = "MyBatis Helper"
 version = "0.6.0"
 description = "Jumps between MyBatis mapper interfaces and their XML statements, resultMaps, sql/include fragments, namespaces or annotation SQL (gutter arrows and Go to Definition), completes statement and sql ids and #{parameters}, and navigates statement calls by name (session.selectList(\"ns.id\")) in ordinary classes."

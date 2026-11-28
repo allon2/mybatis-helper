@@ -2,7 +2,7 @@
 
 [![OpenIDEA](https://img.shields.io/badge/OpenIDEA-%5E1.4-blue)](https://github.com/l0ng-ai/openidea)
 
-[OpenIDEA](https://github.com/l0ng-ai/openidea) 的 [MyBatis](https://mybatis.org/mybatis-3/) 框架插件(插件 id:`mybatis-helper`):在 mapper 接口与对应的 XML、resultMap、sql 片段、语句调用之间互相跳转(行号槽箭头 + Go to Definition),并补全语句 id、`<sql>` id 和 `#{参数}`。
+[OpenIDEA](https://github.com/l0ng-ai/openidea) 的 [MyBatis](https://mybatis.org/mybatis-3/) 框架插件(插件 id:`allon2.mybatis-helper`):在 mapper 接口与对应的 XML、resultMap、sql 片段、语句调用之间互相跳转(行号槽箭头 + Go to Definition),并补全语句 id、`<sql>` id 和 `#{参数}`。
 
 简体中文 · <a href="README.en.md">English</a>
 

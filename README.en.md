@@ -2,7 +2,7 @@
 
 [![OpenIDEA](https://img.shields.io/badge/OpenIDEA-%5E1.4-blue)](https://github.com/l0ng-ai/openidea)
 
-A [MyBatis](https://mybatis.org/mybatis-3/) framework plugin for [OpenIDEA](https://github.com/l0ng-ai/openidea) (`id: mybatis-helper`): jump between mapper interfaces and their XML, result maps, sql fragments and statement calls — with gutter arrows and Go to Definition — and get completion for statement ids, `<sql>` ids and `#{parameters}`.
+A [MyBatis](https://mybatis.org/mybatis-3/) framework plugin for [OpenIDEA](https://github.com/l0ng-ai/openidea) (`id: allon2.mybatis-helper`): jump between mapper interfaces and their XML, result maps, sql fragments and statement calls — with gutter arrows and Go to Definition — and get completion for statement ids, `<sql>` ids and `#{parameters}`.
 
 [简体中文](README.md) · English
 
