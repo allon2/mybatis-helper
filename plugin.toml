@@ -1,0 +1,30 @@
+id = "mybatis-helper"
+name = "MyBatis Helper"
+version = "0.6.0"
+description = "Jumps between MyBatis mapper interfaces and their XML statements, resultMaps, sql/include fragments, namespaces or annotation SQL (gutter arrows and Go to Definition), completes statement and sql ids and #{parameters}, and navigates statement calls by name (session.selectList(\"ns.id\")) in ordinary classes."
+authors = ["OpenIDEA contributors"]
+license = "Apache-2.0"
+change-notes = "0.6.0 — the whole project is indexed in the background: every mapper XML, mapper interface and statement call gets its gutter arrow and Go to Definition from the host's index, so nothing waits on an interactive call anymore, and the editor tells when indexing is still running. 0.5.2 — statement calls in a class calling one mapper many times no longer outlast the editor call's deadline: the mapper XML is read and parsed once per call instead of once per call site, and each namespace is resolved once. Gutter arrows no longer go missing on such files. The namespace→XML index also survives an IDE restart without an intervening save, and a changed mapper XML is re-parsed. 0.5.1 — the namespace→XML index is persisted to the plugin's storage when projects are switched or the IDE exits cleanly, and restored on the next start, so large projects no longer rescan at every open. 0.5.0 — statement calls by name in ordinary classes (session.selectList(\"ns.id\")) get gutter arrows and Go to Definition; call methods and receiver classes (e.g. org.mybatis.spring.SqlSessionTemplate) are configurable in the settings. 0.4.2 — the XML named like the mapper interface is found by its file name, and a found XML is kept, so gutter arrows no longer go missing in large projects. 0.4.1 — the XML for a mapper interface is found by a search, so gutter arrows no longer time out on projects with many XML files. 0.4.0 — result maps: @ResultMap navigates to @Results(id)/XML resultMap and completes ids; resultMap= in XML jumps too. 0.3.0 — annotation SQL: #{…}/${…} in @Select/@Insert/@Update/@Delete navigates to @Param/parameters and completes them; pure-annotation mappers need no XML. 0.2.0 — namespace, resultMap/extends and sql/include navigation, refid completion; 0.1.0 — first release: navigation both ways, line markers, id and parameter completion."
+categories = ["frameworks"]
+engines.openidea = "^1.4"
+wasm = "dist/plugin.wasm"
+activation = ["on-command:*"]
+
+[capabilities]
+required = ["project.read", "events", "storage"]
+
+[[contributes.providers]]
+kinds = ["definition", "line-markers", "completion"]
+languages = ["java", "xml"]
+
+# Background full-project indexing: the host scans every XML and Java file in
+# cancellable batches, the plugin answers once per document with the keys it
+# declares and refers to, and the host resolves gutter arrows and Go to
+# Definition from its in-memory graph without calling the plugin again. The
+# interactive providers above stay as the fallback while the index builds.
+[[contributes.documentIndexers]]
+extensions = ["xml", "java"]
+
+[contributes.settings]
+title = "MyBatis Helper"
+schema = "settings.schema.json"

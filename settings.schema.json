@@ -1,0 +1,18 @@
+{
+  "properties": {
+    "callMethods": {
+      "type": "array",
+      "title": "Call methods",
+      "description": "Method names whose first string argument is treated as a statement reference (\"namespace.id\") and gets navigation to the XML statement.",
+      "items": { "type": "string" },
+      "default": ["selectList", "selectMap", "selectOne", "select", "insert", "update", "delete"]
+    },
+    "callClasses": {
+      "type": "array",
+      "title": "Receiver classes",
+      "description": "Classes (or their simple names) a call must be made on to count: e.g. org.mybatis.spring.SqlSessionTemplate. The whole receiver matches, ends with an entry, or an entry ends with the receiver, so a getSqlSession() helper that returns SqlSessionTemplate also counts. Clear the list to match any receiver by method name alone.",
+      "items": { "type": "string" },
+      "default": ["org.mybatis.spring.SqlSessionTemplate", "org.apache.ibatis.session.SqlSession", "org.apache.ibatis.session.SqlSessionFactory"]
+    }
+  }
+}
