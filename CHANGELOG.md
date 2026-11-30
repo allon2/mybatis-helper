@@ -1,0 +1,19 @@
+# What's New
+
+## 0.6.0.1
+
+- Bilingual description and release notes (English + Simplified Chinese), now as Markdown files.
+- Author: allon2.
+
+## 0.6.0
+
+- **Background full-project indexing** — every mapper XML, mapper interface and statement call gets its gutter arrow and Go to Definition from the host's index, so nothing waits on an interactive call anymore, and the editor tells when indexing is still running.
+- 0.5.2 — statement calls in a class calling one mapper many times no longer outlast the editor call's deadline: the mapper XML is read and parsed once per call instead of once per call site, and each namespace is resolved once. Gutter arrows no longer go missing on such files. The namespace→XML index also survives an IDE restart without an intervening save, and a changed mapper XML is re-parsed.
+- 0.5.1 — the namespace→XML index is persisted to the plugin's storage when projects are switched or the IDE exits cleanly, and restored on the next start, so large projects no longer rescan at every open.
+- 0.5.0 — statement calls by name in ordinary classes (`session.selectList("ns.id")`) get gutter arrows and Go to Definition; call methods and receiver classes (e.g. `org.mybatis.spring.SqlSessionTemplate`) are configurable in the settings.
+- 0.4.2 — the XML named like the mapper interface is found by its file name, and a found XML is kept, so gutter arrows no longer go missing in large projects.
+- 0.4.1 — the XML for a mapper interface is found by a search, so gutter arrows no longer time out on projects with many XML files.
+- 0.4.0 — result maps: `@ResultMap` navigates to `@Results(id)` / XML `resultMap` and completes ids; `resultMap=` in XML jumps too.
+- 0.3.0 — annotation SQL: `#{…}` / `${…}` in `@Select` / `@Insert` / `@Update` / `@Delete` navigates to `@Param` / parameters and completes them; pure-annotation mappers need no XML.
+- 0.2.0 — namespace, `resultMap`/`extends` and `sql`/`include` navigation, refid completion.
+- 0.1.0 — first release: navigation both ways, line markers, id and parameter completion.

@@ -2,7 +2,7 @@
 
 [![OpenIDEA](https://img.shields.io/badge/OpenIDEA-%5E1.4-blue)](https://github.com/l0ng-ai/openidea)
 
-[OpenIDEA](https://github.com/l0ng-ai/openidea) 的 [MyBatis](https://mybatis.org/mybatis-3/) 框架插件(插件 id:`allon2.mybatis-helper`):在 mapper 接口与对应的 XML、resultMap、sql 片段、语句调用之间互相跳转(行号槽箭头 + Go to Definition),并补全语句 id、`<sql>` id 和 `#{参数}`。
+[OpenIDEA](https://github.com/l0ng-ai/openidea) 的 [MyBatis](https://mybatis.org/mybatis-3/) 框架插件(插件 id:`allon2.mybatis-helper`,作者 allon2):在 MyBatis mapper 接口与其 XML 语句、resultMap、sql/include 片段、命名空间或注解 SQL 之间互相跳转(行号槽箭头 + Go to Definition),补全语句 id、`<sql>` id 和 `#{参数}`,并支持普通类中按名调用的语句跳转(`session.selectList("ns.id")`)。
 
 简体中文 · <a href="README.en.md">English</a>
 
@@ -14,6 +14,8 @@
 - **注解 SQL** — `@Select` / `@Insert` / `@Update` / `@Delete` 里的 `#{…}` / `${…}` 跳到 `@Param` / 方法参数并支持补全;纯注解 mapper 不需要 XML。
 - **按名调用语句** — 普通类里按名调用语句(如 `getSqlSession().selectList("com.acme.UserMapper.findById", params)`),字符串字面量跳到 XML 语句的 `id` 并显示行号槽箭头。调用的方法名和接收者类可在设置中配置。
 - **后台全量索引** — 项目里的每个 mapper XML、mapper 接口和语句调用字符串都由宿主的 document indexers 在后台建立索引,跳转直接从内存图返回,不再等待交互式调用;编辑器会显示索引进度。
+- **跨模块查找** — 工作区里 mapper XML 与调用方不在同一模块根目录时,插件会在其他打开的项目中继续查找(优先按文件名,再按 `namespace` 搜索),后台扫描可随时取消。
+- **索引持久化** — 命名空间→XML 的索引在切换项目或 IDE 正常退出时写入插件存储,下次启动直接恢复;每次使用前会重新读取 XML 校验,文件移动或删除会自动失效。
 
 ## 安装
 
@@ -36,7 +38,17 @@ openidea-plugin link .
 | 设置 | 默认值 | 说明 |
 |---|---|---|
 | `callMethods` | `selectList`、`selectMap`、`selectOne`、`select`、`insert`、`update`、`delete` | 首个字符串参数被当作语句引用的方法名 |
-| `callClasses` | `SqlSessionTemplate`、`SqlSession`、`SqlSessionFactory` | 调用所在接收者需匹配的类(或简单名) |
+| `callClasses` | `SqlSessionTemplate`、`SqlSession`、`SqlSessionFactory` | 调用所在接收者需匹配的类(或简单名);清空列表则仅按方法名匹配任意接收者 |
+
+## 更新日志(摘要)
+
+- **0.6.0** — 全项目后台索引:每个 mapper XML、mapper 接口和语句调用都从宿主索引获得行号槽箭头与 Go to Definition;编辑器提示索引进行中。
+- **0.5.2 / 0.5.1** — 同一 mapper 的多次调用只解析一次 XML;命名空间→XML 索引随项目切换/正常退出持久化,下次启动恢复。
+- **0.5.0** — 普通类中按名调用的语句获得跳转与行号槽箭头;调用方法与接收者类可配置。
+- **0.4.0 / 0.3.0** — 结果映射(`@ResultMap` ↔ `<resultMap>`);注解 SQL 的 `#{…}`/`${…}` 跳转与补全。
+- **0.2.0 / 0.1.0** — 命名空间、resultMap/extends、sql/include 跳转与 refid 补全;首个版本。
+
+完整日志见插件设置页的 change notes。
 
 ## 许可
 

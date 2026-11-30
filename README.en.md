@@ -2,7 +2,7 @@
 
 [![OpenIDEA](https://img.shields.io/badge/OpenIDEA-%5E1.4-blue)](https://github.com/l0ng-ai/openidea)
 
-A [MyBatis](https://mybatis.org/mybatis-3/) framework plugin for [OpenIDEA](https://github.com/l0ng-ai/openidea) (`id: allon2.mybatis-helper`): jump between mapper interfaces and their XML, result maps, sql fragments and statement calls — with gutter arrows and Go to Definition — and get completion for statement ids, `<sql>` ids and `#{parameters}`.
+A [MyBatis](https://mybatis.org/mybatis-3/) framework plugin for [OpenIDEA](https://github.com/l0ng-ai/openidea) (`id: allon2.mybatis-helper`, by allon2): jump between MyBatis mapper interfaces and their XML statements, result maps, sql/include fragments, namespaces or annotation SQL — with gutter arrows and Go to Definition — get completion for statement ids, `<sql>` ids and `#{parameters}`, and navigate statement calls by name (`session.selectList("ns.id")`) in ordinary classes.
 
 [简体中文](README.md) · English
 
@@ -14,6 +14,8 @@ A [MyBatis](https://mybatis.org/mybatis-3/) framework plugin for [OpenIDEA](http
 - **Annotation SQL** — `#{…}` / `${…}` in `@Select` / `@Insert` / `@Update` / `@Delete` navigates to `@Param` / parameters and completes them; pure-annotation mappers need no XML.
 - **Statement calls by name** — in ordinary classes (`getSqlSession().selectList("com.acme.UserMapper.findById", params)`) the string literal jumps to the XML statement's `id` and gets a gutter arrow. Call methods and receiver classes are configurable in settings.
 - **Background full-project indexing** — every mapper XML, mapper interface and statement call string in the project is indexed in the background by the host's document indexers, so navigation answers from the in-memory graph without waiting on an interactive call, and the editor shows indexing progress.
+- **Cross-module lookup** — when the mapper XML and its callers live in different module roots of a workspace, the plugin keeps looking in the other open projects (by file name first, then by a `namespace` search); the background sweep can be cancelled at any time.
+- **Persisted index** — the namespace→XML index is written to the plugin's storage when projects are switched or the IDE exits cleanly and restored on the next start; every entry is re-proven by reading the XML, so a moved or deleted mapper heals on its own.
 
 ## Install
 
@@ -36,7 +38,17 @@ openidea-plugin link .
 | Setting | Default | Description |
 |---|---|---|
 | `callMethods` | `selectList`, `selectMap`, `selectOne`, `select`, `insert`, `update`, `delete` | Method names whose first string argument is a statement reference |
-| `callClasses` | `SqlSessionTemplate`, `SqlSession`, `SqlSessionFactory` | Classes (or simple names) a call must be made on to count |
+| `callClasses` | `SqlSessionTemplate`, `SqlSession`, `SqlSessionFactory` | Classes (or simple names) a call must be made on to count; clear the list to match any receiver by method name alone |
+
+## Changelog (summary)
+
+- **0.6.0** — the whole project is indexed in the background: every mapper XML, mapper interface and statement call gets its gutter arrow and Go to Definition from the host's index, and the editor shows indexing progress.
+- **0.5.2 / 0.5.1** — a class calling one mapper many times parses that XML once; the namespace→XML index is persisted on project switch and on a clean exit, and restored on the next start.
+- **0.5.0** — statement calls by name in ordinary classes get navigation and gutter arrows; call methods and receiver classes are configurable.
+- **0.4.0 / 0.3.0** — result maps (`@ResultMap` ↔ `<resultMap>`); `#{…}`/`${…}` in annotation SQL navigate and complete.
+- **0.2.0 / 0.1.0** — namespace, resultMap/extends and sql/include navigation with refid completion; first release.
+
+The full list is in the plugin's change notes.
 
 ## License
 
