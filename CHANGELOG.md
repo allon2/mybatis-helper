@@ -1,6 +1,6 @@
 # What's New
 
-## 0.6.0.1
+## 0.6.1
 
 - Bilingual description and release notes (English + Simplified Chinese), now as Markdown files.
 - Author: allon2.
