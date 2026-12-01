@@ -1,5 +1,10 @@
 # 更新日志
 
+## 0.7.0
+
+- **搜索框定位语句** — 在搜索框输入 `命名空间.id`(如 `com.acme.UserMapper.findById`),直接跳到该语句在 mapper XML 中的位置。插件提供独立的 **MyBatis Statements** 标签页,结果不会混进 All 页。
+- 只输 id(`findById`)时按前缀匹配项目里的各个命名空间;命名空间后加一个点(`com.acme.UserMapper.`)则列出它的全部语句。id 匹配不区分大小写,精确匹配排在前面。
+
 ## 0.6.1
 
 - 插件说明与更新日志改为 Markdown 文件,并提供中英双语(英文 + 简体中文)。

@@ -13,6 +13,7 @@ A [MyBatis](https://mybatis.org/mybatis-3/) framework plugin for [OpenIDEA](http
 - **Sql fragments** — `<include refid="…">` navigates to `<sql id>`, with refid completion.
 - **Annotation SQL** — `#{…}` / `${…}` in `@Select` / `@Insert` / `@Update` / `@Delete` navigates to `@Param` / parameters and completes them; pure-annotation mappers need no XML.
 - **Statement calls by name** — in ordinary classes (`getSqlSession().selectList("com.acme.UserMapper.findById", params)`) the string literal jumps to the XML statement's `id` and gets a gutter arrow. Call methods and receiver classes are configurable in settings.
+- **Search Everywhere** — type `namespace.id` (e.g. `com.acme.UserMapper.findById`) into the search box to jump straight to the statement's position in the mapper XML. The plugin adds its own **MyBatis Statements** tab; a bare id (`findById`) matches by prefix across the project's namespaces, and a namespace with a trailing dot lists all of its statements.
 - **Background full-project indexing** — every mapper XML, mapper interface and statement call string in the project is indexed in the background by the host's document indexers, so navigation answers from the in-memory graph without waiting on an interactive call, and the editor shows indexing progress.
 - **Cross-module lookup** — when the mapper XML and its callers live in different module roots of a workspace, the plugin keeps looking in the other open projects (by file name first, then by a `namespace` search); the background sweep can be cancelled at any time.
 - **Persisted index** — the namespace→XML index is written to the plugin's storage when projects are switched or the IDE exits cleanly and restored on the next start; every entry is re-proven by reading the XML, so a moved or deleted mapper heals on its own.
@@ -42,6 +43,7 @@ openidea-plugin link .
 
 ## Changelog (summary)
 
+- **0.7.0** — Search Everywhere: type `namespace.id` to jump straight to the statement in the mapper XML, on its own **MyBatis Statements** tab.
 - **0.6.0** — the whole project is indexed in the background: every mapper XML, mapper interface and statement call gets its gutter arrow and Go to Definition from the host's index, and the editor shows indexing progress.
 - **0.5.2 / 0.5.1** — a class calling one mapper many times parses that XML once; the namespace→XML index is persisted on project switch and on a clean exit, and restored on the next start.
 - **0.5.0** — statement calls by name in ordinary classes get navigation and gutter arrows; call methods and receiver classes are configurable.

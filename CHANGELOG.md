@@ -1,5 +1,10 @@
 # What's New
 
+## 0.7.0
+
+- **Search Everywhere** — type `namespace.id` (e.g. `com.acme.UserMapper.findById`) into the search box to jump straight to the statement's position in the mapper XML. The plugin adds its own **MyBatis Statements** tab, so its results stay out of the All tab.
+- A bare id (`findById`) matches by prefix across the project's namespaces, and a namespace with a trailing dot (`com.acme.UserMapper.`) lists all of its statements. Ids match case-insensitively, exact matches first.
+
 ## 0.6.1
 
 - Bilingual description and release notes (English + Simplified Chinese), now as Markdown files.

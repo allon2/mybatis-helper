@@ -11,6 +11,7 @@
 
 use openidea_plugin::indexing::{Anchor as IndexAnchor, Document as IndexedDocument, DocumentIndexer, Edges};
 use openidea_plugin::providers::{CompletionItem, CompletionKind, Document, LineMarker, Providers};
+use openidea_plugin::search::{SearchItem, SearchPage, SearchProvider, SearchTarget};
 use openidea_plugin::text::{offset, position};
 use openidea_plugin::{
     Context, Error, Event, EventKind, Invocation, Location, Plugin, Position, Project, Range, TextQuery,
@@ -1838,6 +1839,157 @@ impl Plugin for Navigator {
     }
 }
 
+/// Search Everywhere, category `statements`: the query names a statement by
+/// `namespace.id` (`com.acme.UserMapper.findById`), by id alone (every
+/// namespace's `findById`), or by namespace alone (its statements, listed).
+/// Results jump to the id attribute's position in the mapper XML.
+///
+/// The host gives the call 2 seconds and cancels it when the query changes, so
+/// nothing is scanned from scratch: namespaces resolve through the persisted
+/// index (an entry that misses is looked up the ordinary way — file name first,
+/// then a namespace search — and cached for the next keystroke), and ids come
+/// from the XMLs the index names, which stay parsed in `parsed`. A query part
+/// is matched case-insensitively, exact matches before prefixes.
+impl SearchProvider for Navigator {
+    fn search(&mut self, category: &str, query: &str, limit: u32, ctx: &Invocation) -> Result<SearchPage, Error> {
+        if category != "statements" {
+            return Ok(SearchPage::default());
+        }
+        let query = query.trim();
+        if query.len() > 1024 || query.is_empty() {
+            return Ok(SearchPage::default());
+        }
+        let Some(project) = ctx.project() else { return Ok(SearchPage::default()) };
+        // The host validates the page against `limit`; never exceed it.
+        let limit = limit.min(200) as usize;
+        let mut items: Vec<SearchItem> = Vec::new();
+        // A namespace holds dots itself, so the query is read in two passes:
+        // whole first (`ns` — every statement of the namespace), then the
+        // classic split (ids never hold dots, so the part after the last dot
+        // is the id; `ns.still.Iding` lists nothing until the id closes).
+        if let Some(ns) = query.strip_suffix('.').filter(|ns| !ns.is_empty()) {
+            self.list_statements(ns, &project, &mut items, limit);
+        } else if query.contains('.') && !self.list_statements(query, &project, &mut items, limit) {
+            let (ns, id) = match query.rsplit_once('.') {
+                Some((ns, id)) if !ns.is_empty() && !id.is_empty() => (ns, id),
+                _ => return Ok(SearchPage { items, has_more: false }),
+            };
+            let lower = id.to_lowercase();
+            for (path, xml) in self.mapper_xmls(&project, ns) {
+                let mut exact: Vec<&Named> = Vec::new();
+                let mut prefix: Vec<&Named> = Vec::new();
+                for s in &xml.statements {
+                    if s.name.is_empty() {
+                        continue;
+                    }
+                    if s.name == id {
+                        exact.push(s);
+                    } else if s.name.to_lowercase().starts_with(&lower) {
+                        prefix.push(s);
+                    }
+                }
+                for s in exact.into_iter().chain(prefix) {
+                    if items.len() >= limit {
+                        break;
+                    }
+                    items.push(SearchItem {
+                        id: format!("{ns}.{}", s.name),
+                        title: s.name.clone(),
+                        description: Some(ns.to_string()),
+                        target: SearchTarget::Location(Location { path: path.clone(), range: s.range }),
+                    });
+                }
+            }
+        } else if !query.contains('.') {
+            // `id` alone — the matching statements of every namespace this
+            // project's index knows (navigation fills it; a query before any
+            // navigation starts from the interfaces the symbol index names).
+            let lower = query.to_lowercase();
+            for ns in self.known_namespaces(&project) {
+                if items.len() >= limit {
+                    break;
+                }
+                for (path, xml) in self.mapper_xmls(&project, &ns) {
+                    for s in &xml.statements {
+                        if s.name.is_empty() || !s.name.to_lowercase().starts_with(&lower) {
+                            continue;
+                        }
+                        if items.len() >= limit {
+                            break;
+                        }
+                        items.push(SearchItem {
+                            id: format!("{ns}.{}", s.name),
+                            title: s.name.clone(),
+                            description: Some(ns.to_string()),
+                            target: SearchTarget::Location(Location { path: path.clone(), range: s.range }),
+                        });
+                    }
+                }
+            }
+        }
+        let has_more = items.len() >= limit;
+        items.truncate(limit);
+        Ok(SearchPage { items, has_more })
+    }
+}
+
+impl Navigator {
+    /// Every statement of the namespace `ns`, in file order, appended to
+    /// `items` (up to `limit`); whether the namespace resolved at all.
+    fn list_statements(
+        &mut self,
+        ns: &str,
+        project: &Project,
+        items: &mut Vec<SearchItem>,
+        limit: usize,
+    ) -> bool {
+        let Some((path, xml)) = self.mapper_xmls(project, ns).into_iter().next() else { return false };
+        for s in xml.statements.iter().filter(|s| !s.name.is_empty()) {
+            if items.len() >= limit {
+                break;
+            }
+            items.push(SearchItem {
+                id: format!("{ns}.{}", s.name),
+                title: s.name.clone(),
+                description: Some(ns.to_string()),
+                target: SearchTarget::Location(Location { path: path.clone(), range: s.range }),
+            });
+        }
+        true
+    }
+
+    /// The parsed mapper XML declaring `namespace`: exactly the one file the
+    /// index (or a fresh lookup, cached by `xml_for`) maps it to.
+    fn mapper_xmls(&mut self, project: &Project, namespace: &str) -> Vec<(String, MapperXml)> {
+        self.xml_for(project, namespace).into_iter().map(|(path, xml)| (path, xml)).collect()
+    }
+
+    /// The namespaces a bare-id query may answer from: the current root's
+    /// index entries (navigation fills them), plus — when the root was never
+    /// navigated and the index is empty — the `*Mapper` interfaces the host's
+    /// symbol index names. The id is matched against the statements, so the
+    /// namespaces pass unfiltered.
+    fn known_namespaces(&mut self, project: &Project) -> Vec<String> {
+        let root = match project.root() {
+            Ok(root) => root,
+            Err(_) => return Vec::new(),
+        };
+        let mut names: Vec<String> = match self.xml_index.get(&root) {
+            Some(entries) if !entries.is_empty() => entries.keys().cloned().collect(),
+            _ => project
+                .symbols("*Mapper", 200)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| s.name)
+                .filter(|name| name.contains('.'))
+                .collect(),
+        };
+        names.sort();
+        names.dedup();
+        names
+    }
+}
+
 // Keys published to the host's navigation graph (`documentIndexers`). A key
 // is an exact string both sides spell the same way, so no per-file state is
 // needed and either side may be indexed first:
@@ -1858,7 +2010,7 @@ impl Plugin for Navigator {
 // publish the call string's range as a reference and marker of the statement's
 // key, so a class full of calls gets its arrows from the graph too — the
 // provider path (`call_links`) stays as the fallback while the index builds.
-register_plugin!(Navigator, providers, indexing);
+register_plugin!(Navigator, providers, indexing, search);
 
 /// A key family may name a namespace or id of any length, but the host drops
 /// keys past 1024 bytes; publishing one would reject the whole document's
@@ -3089,6 +3241,54 @@ mod tests {
         let mut n = Navigator::default();
         n.activate(&Context::default()).unwrap();
         assert!(!n.xml_index.is_empty());
+    }
+
+    /// Search Everywhere, category `statements`: `ns.id` jumps to the id in
+    /// the XML, a bare id finds it in every indexed namespace, a trailing dot
+    /// lists the namespace's statements, and unknown categories answer empty.
+    #[test]
+    fn searches_statements() {
+        let _host = setup();
+        let mut n = Navigator::default();
+        // Fill the index the way ordinary navigation does (the bare-id query
+        // below reads the namespaces from it).
+        let java = doc("/project/src/main/java/com/acme/UserMapper.java", "java", JAVA);
+        assert!(!n.line_markers(&java).is_empty());
+        let ctx = _host.invocation();
+
+        // `ns.id` — the statement's id range in the XML.
+        let page = n.search("statements", "com.acme.UserMapper.findById", 20, &ctx).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, "com.acme.UserMapper.findById");
+        assert_eq!(page.items[0].title, "findById");
+        // The row shows the id, then the namespace; the host adds the file name.
+        assert_eq!(page.items[0].description.as_deref(), Some("com.acme.UserMapper"));
+        let SearchTarget::Location(loc) = &page.items[0].target else { panic!("not a location") };
+        assert!(loc.path.ends_with("UserMapper.xml"), "{}", loc.path);
+        assert_eq!(loc.range, Range::new(Position::new(2, 14), Position::new(2, 22)));
+
+        // Case-insensitive prefix: `find` lists findById (insert does not).
+        let page = n.search("statements", "com.acme.UserMapper.find", 20, &ctx).unwrap();
+        assert_eq!(page.items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["findById"]);
+
+        // A trailing dot lists the namespace's statements in file order.
+        let page = n.search("statements", "com.acme.UserMapper.", 20, &ctx).unwrap();
+        assert_eq!(page.items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["findById", "insert"]);
+
+        // A bare id finds the statement in every indexed namespace.
+        let page = n.search("statements", "insert", 20, &ctx).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, "com.acme.UserMapper.insert");
+
+        // A namespace alone lists its statements; an id matching nothing
+        // answers an empty page; so does a stray leading dot.
+        assert!(!n.search("statements", "com.acme.UserMapper", 20, &ctx).unwrap().items.is_empty());
+        assert!(n.search("statements", "com.acme.UserMapper.gone", 20, &ctx).unwrap().items.is_empty());
+        assert!(n.search("statements", ".find", 20, &ctx).unwrap().items.is_empty());
+        assert!(n.search("statements", "", 20, &ctx).unwrap().items.is_empty());
+
+        // Another category is not ours.
+        assert!(n.search("routes", "com.acme.UserMapper.findById", 20, &ctx).unwrap().items.is_empty());
     }
 
 }

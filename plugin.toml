@@ -1,11 +1,11 @@
 id = "allon2.mybatis-helper"
 name = "MyBatis Helper"
-version = "0.6.1"
+version = "0.7.0"
 description = "Jumps between MyBatis mapper interfaces and their XML statements, resultMaps, sql/include fragments, namespaces or annotation SQL (gutter arrows and Go to Definition), completes statement and sql ids and #{parameters}, and navigates statement calls by name (session.selectList(\"ns.id\")) in ordinary classes."
 description-file = "description.md"
 authors = ["allon2"]
 license = "Apache-2.0"
-change-notes = "0.6.1 — bilingual (English + Simplified Chinese) Markdown description and release notes. 0.6.0 — background full-project indexing: every mapper XML, mapper interface and statement call gets its gutter arrow and Go to Definition from the host's index."
+change-notes = "0.7.0 — Search Everywhere: type `namespace.id` in the search box to jump straight to the statement in the mapper XML; bare ids match by prefix across namespaces, a trailing dot lists a namespace's statements. 0.6.1 — bilingual (English + Simplified Chinese) Markdown description and release notes. 0.6.0 — background full-project indexing: every mapper XML, mapper interface and statement call gets its gutter arrow and Go to Definition from the host's index."
 change-notes-file = "CHANGELOG.md"
 categories = ["frameworks"]
 engines.openidea = "^1.18"
@@ -26,6 +26,14 @@ languages = ["java", "xml"]
 # interactive providers above stay as the fallback while the index builds.
 [[contributes.documentIndexers]]
 extensions = ["xml", "java"]
+
+# Search Everywhere: a query of `namespace.id` (or a bare statement id, or a
+# namespace) lists the matching MyBatis statements and jumps to the id's
+# position in the mapper XML. The category is its own tab next to the built-in
+# ones.
+[[contributes.searchCategories]]
+id = "statements"
+title = "MyBatis Statements"
 
 [contributes.settings]
 title = "MyBatis Helper"
