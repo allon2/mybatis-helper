@@ -1901,30 +1901,40 @@ impl SearchProvider for Navigator {
                 }
             }
         } else if !query.contains('.') {
-            // `id` alone — the matching statements of every namespace this
-            // project's index knows (navigation fills it; a query before any
-            // navigation starts from the interfaces the symbol index names).
+            // `id` alone — the matching statements of every mapper XML the
+            // project holds, walked fresh (`**/*.xml`): the navigation index is
+            // only history, so on first use (or for mappers never visited) it
+            // would answer nothing or skip namespaces.
             let lower = query.to_lowercase();
-            for ns in self.known_namespaces(&project) {
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            if let Ok(files) = project.find_files("**/*.xml", MAX_MAPPERS) {
+                for path in files {
+                    if items.len() >= limit {
+                        break;
+                    }
+                    let Some(xml) = Self::read_cached(&mut self.parsed, &project, &path) else { continue };
+                    let Some(ns) = xml.namespace.as_ref().map(|n| n.name.clone()).filter(|n| !n.is_empty()) else { continue };
+                    seen.insert(ns.clone());
+                    self.push_statements(&ns, &path, &xml, &lower, &mut items, limit);
+                }
+            }
+            // Namespaces of other open projects (workspace siblings) answered
+            // by the persisted index: their files are outside this root's walk.
+            let root = project.root().unwrap_or_default();
+            let indexed: Vec<(String, String)> = self
+                .xml_index
+                .get(&root)
+                .into_iter()
+                .flat_map(|e| e.iter())
+                .filter(|(ns, (_, path))| !seen.contains(*ns) && path.as_deref().is_some_and(|p| !is_under(p, &root)))
+                .map(|(ns, (_, path))| (ns.clone(), path.clone().unwrap_or_default()))
+                .collect();
+            for (ns, path) in indexed {
                 if items.len() >= limit {
                     break;
                 }
-                for (path, xml) in self.mapper_xmls(&project, &ns) {
-                    for s in &xml.statements {
-                        if s.name.is_empty() || !s.name.to_lowercase().starts_with(&lower) {
-                            continue;
-                        }
-                        if items.len() >= limit {
-                            break;
-                        }
-                        items.push(SearchItem {
-                            id: format!("{ns}.{}", s.name),
-                            title: s.name.clone(),
-                            description: Some(ns.to_string()),
-                            target: SearchTarget::Location(Location { path: path.clone(), range: s.range }),
-                        });
-                    }
-                }
+                let Some(xml) = Self::read_cached(&mut self.parsed, &project, &path) else { continue };
+                self.push_statements(&ns, &path, &xml, &lower, &mut items, limit);
             }
         }
         let has_more = items.len() >= limit;
@@ -1964,29 +1974,41 @@ impl Navigator {
         self.xml_for(project, namespace).into_iter().map(|(path, xml)| (path, xml)).collect()
     }
 
-    /// The namespaces a bare-id query may answer from: the current root's
-    /// index entries (navigation fills them), plus — when the root was never
-    /// navigated and the index is empty — the `*Mapper` interfaces the host's
-    /// symbol index names. The id is matched against the statements, so the
-    /// namespaces pass unfiltered.
-    fn known_namespaces(&mut self, project: &Project) -> Vec<String> {
-        let root = match project.root() {
-            Ok(root) => root,
-            Err(_) => return Vec::new(),
-        };
-        let mut names: Vec<String> = match self.xml_index.get(&root) {
-            Some(entries) if !entries.is_empty() => entries.keys().cloned().collect(),
-            _ => project
-                .symbols("*Mapper", 200)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|s| s.name)
-                .filter(|name| name.contains('.'))
-                .collect(),
-        };
-        names.sort();
-        names.dedup();
-        names
+    /// The statements of one mapper XML whose id starts with `lower` (the
+    /// lower-cased query), appended to `items` up to `limit`. Exact matches
+    /// come before prefix matches.
+    fn push_statements(
+        &mut self,
+        ns: &str,
+        path: &str,
+        xml: &MapperXml,
+        lower: &str,
+        items: &mut Vec<SearchItem>,
+        limit: usize,
+    ) {
+        let mut exact: Vec<&Named> = Vec::new();
+        let mut prefix: Vec<&Named> = Vec::new();
+        for s in &xml.statements {
+            if s.name.is_empty() {
+                continue;
+            }
+            if s.name.to_lowercase() == lower {
+                exact.push(s);
+            } else if s.name.to_lowercase().starts_with(lower) {
+                prefix.push(s);
+            }
+        }
+        for s in exact.into_iter().chain(prefix) {
+            if items.len() >= limit {
+                break;
+            }
+            items.push(SearchItem {
+                id: format!("{ns}.{}", s.name),
+                title: s.name.clone(),
+                description: Some(ns.to_string()),
+                target: SearchTarget::Location(Location { path: path.to_owned(), range: s.range }),
+            });
+        }
     }
 }
 
@@ -3244,16 +3266,13 @@ mod tests {
     }
 
     /// Search Everywhere, category `statements`: `ns.id` jumps to the id in
-    /// the XML, a bare id finds it in every indexed namespace, a trailing dot
-    /// lists the namespace's statements, and unknown categories answer empty.
+    /// the XML, a bare id finds it in every mapper XML of the project, a
+    /// trailing dot lists the namespace's statements, and unknown categories
+    /// answer empty.
     #[test]
     fn searches_statements() {
         let _host = setup();
         let mut n = Navigator::default();
-        // Fill the index the way ordinary navigation does (the bare-id query
-        // below reads the namespaces from it).
-        let java = doc("/project/src/main/java/com/acme/UserMapper.java", "java", JAVA);
-        assert!(!n.line_markers(&java).is_empty());
         let ctx = _host.invocation();
 
         // `ns.id` — the statement's id range in the XML.
@@ -3275,7 +3294,7 @@ mod tests {
         let page = n.search("statements", "com.acme.UserMapper.", 20, &ctx).unwrap();
         assert_eq!(page.items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["findById", "insert"]);
 
-        // A bare id finds the statement in every indexed namespace.
+        // A bare id finds the statement in every mapper XML of the project.
         let page = n.search("statements", "insert", 20, &ctx).unwrap();
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].id, "com.acme.UserMapper.insert");
@@ -3289,6 +3308,45 @@ mod tests {
 
         // Another category is not ours.
         assert!(n.search("routes", "com.acme.UserMapper.findById", 20, &ctx).unwrap().items.is_empty());
+    }
+
+    /// A bare-id query walks the project's XML files (cold start: the
+    /// navigation index is empty and no mapper was ever navigated), and finds
+    /// the statement in every mapper, not only the one already visited — the
+    /// two cold-start/coverage regressions the registry review reproduced.
+    #[test]
+    fn bare_id_search_walks_all_mappers_without_navigation() {
+        const ORDER_XML: &str = "<?xml version=\"1.0\"?>\n<mapper namespace=\"com.acme.OrderMapper\">\n  <select id=\"findById\" resultType=\"Order\">\n    select * from orders where id = #{id}\n  </select>\n</mapper>\n";
+        let host = MockHost::install();
+        host.add_file("pom.xml", "<project/>");
+        host.add_file("src/main/resources/mapper/UserMapper.xml", XML);
+        host.add_file("src/main/resources/mapper/OrderMapper.xml", ORDER_XML);
+        let ctx = host.invocation();
+
+        // Cold start — no navigation at all, no index: both mappers answer.
+        let mut n = Navigator::default();
+        let page = n.search("statements", "findById", 20, &ctx).unwrap();
+        let ids: Vec<&str> = page.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["com.acme.OrderMapper.findById", "com.acme.UserMapper.findById"],
+            "a cold start must walk the project's mapper XMLs, not read an empty index"
+        );
+        let SearchTarget::Location(loc) = &page.items[1].target else { panic!("not a location") };
+        assert!(loc.path.ends_with("UserMapper.xml"), "{}", loc.path);
+        assert_eq!(loc.range, Range::new(Position::new(2, 14), Position::new(2, 22)));
+
+        // After only UserMapper was navigated (its index entry filled), a bare
+        // id still finds OrderMapper too — a non-empty index is not the full set.
+        let mut n = Navigator::default();
+        let java = doc("/project/src/main/java/com/acme/UserMapper.java", "java", JAVA);
+        assert!(!n.line_markers(&java).is_empty());
+        let page = n.search("statements", "findById", 20, &ctx).unwrap();
+        assert_eq!(
+            page.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["com.acme.OrderMapper.findById", "com.acme.UserMapper.findById"],
+            "a partly filled index must not hide the other mappers"
+        );
     }
 
 }
