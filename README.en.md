@@ -6,9 +6,17 @@ A [MyBatis](https://mybatis.org/mybatis-3/) framework plugin for [OpenIDEA](http
 
 [简体中文](README.md) · English
 
+## Language support
+
+| Language | Scope |
+|---|---|
+| Java | mapper interface navigation, annotation SQL (`#{…}`/`${…}`) navigation and completion, `@ResultMap`, statement calls by name, statement id completion |
+| Kotlin | mapper interface navigation (gutter arrows + Go to Definition, since 0.7.1) |
+| XML | mapper XML: navigation and id completion for statements, resultMaps and `<sql>`/`<include>`, `#{parameter}` completion |
+
 ## Features
 
-- **Mapper ↔ XML navigation** — a mapper interface (`com.acme.UserMapper`) and the XML with `<mapper namespace="com.acme.UserMapper">` point at each other: gutter arrows and Go to Definition on the namespace, methods and statement ids.
+- **Mapper ↔ XML navigation** — a mapper interface (`com.acme.UserMapper`) and the XML with `<mapper namespace="com.acme.UserMapper">` point at each other: gutter arrows and Go to Definition on the namespace, methods and statement ids. The interface may be written in Java or Kotlin.
 - **Result maps** — `@ResultMap` navigates to `@Results(id)` / XML `<resultMap>`, and `resultMap=` / `extends` in XML jump too.
 - **Sql fragments** — `<include refid="…">` navigates to `<sql id>`, with refid completion.
 - **Annotation SQL** — `#{…}` / `${…}` in `@Select` / `@Insert` / `@Update` / `@Delete` navigates to `@Param` / parameters and completes them; pure-annotation mappers need no XML.
@@ -43,6 +51,7 @@ openidea-plugin link .
 
 ## Changelog (summary)
 
+- **0.7.1** — Kotlin mapper interfaces: gutter arrows and Go to Definition work when the interface is written in Kotlin, in the editor and from the background index.
 - **0.7.0** — Search Everywhere: type `namespace.id` to jump straight to the statement in the mapper XML, on its own **MyBatis Statements** tab.
 - **0.6.0** — the whole project is indexed in the background: every mapper XML, mapper interface and statement call gets its gutter arrow and Go to Definition from the host's index, and the editor shows indexing progress.
 - **0.5.2 / 0.5.1** — a class calling one mapper many times parses that XML once; the namespace→XML index is persisted on project switch and on a clean exit, and restored on the next start.

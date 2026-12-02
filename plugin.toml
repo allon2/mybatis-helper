@@ -1,11 +1,11 @@
 id = "allon2.mybatis-helper"
 name = "MyBatis Helper"
-version = "0.7.0"
+version = "0.7.1"
 description = "Jumps between MyBatis mapper interfaces and their XML statements, resultMaps, sql/include fragments, namespaces or annotation SQL (gutter arrows and Go to Definition), completes statement and sql ids and #{parameters}, and navigates statement calls by name (session.selectList(\"ns.id\")) in ordinary classes."
 description-file = "description.md"
 authors = ["allon2"]
 license = "Apache-2.0"
-change-notes = "0.7.0 — Search Everywhere: type `namespace.id` in the search box to jump straight to the statement in the mapper XML; bare ids match by prefix across namespaces, a trailing dot lists a namespace's statements. 0.6.1 — bilingual (English + Simplified Chinese) Markdown description and release notes. 0.6.0 — background full-project indexing: every mapper XML, mapper interface and statement call gets its gutter arrow and Go to Definition from the host's index."
+change-notes = "0.7.1 — Kotlin mapper interfaces: gutter arrows and Go to Definition now work when the interface is written in Kotlin, both in the editor and from the background index. 0.7.0 — Search Everywhere: type `namespace.id` in the search box to jump straight to the statement in the mapper XML; bare ids match by prefix across namespaces, a trailing dot lists a namespace's statements. 0.6.1 — bilingual (English + Simplified Chinese) Markdown description and release notes. 0.6.0 — background full-project indexing: every mapper XML, mapper interface and statement call gets its gutter arrow and Go to Definition from the host's index."
 change-notes-file = "CHANGELOG.md"
 categories = ["frameworks"]
 engines.openidea = "^1.18"
@@ -19,13 +19,19 @@ required = ["project.read", "events", "storage"]
 kinds = ["definition", "line-markers", "completion"]
 languages = ["java", "xml"]
 
-# Background full-project indexing: the host scans every XML and Java file in
-# cancellable batches, the plugin answers once per document with the keys it
-# declares and refers to, and the host resolves gutter arrows and Go to
-# Definition from its in-memory graph without calling the plugin again. The
-# interactive providers above stay as the fallback while the index builds.
+# Kotlin mapper interfaces: gutter arrows and Go to Definition, as for Java
+# (no completion — that reads Java-only shapes such as `@ResultMap(`).
+[[contributes.providers]]
+kinds = ["definition", "line-markers"]
+languages = ["kotlin"]
+
+# Background full-project indexing: the host scans every XML, Java and Kotlin
+# file in cancellable batches, the plugin answers once per document with the
+# keys it declares and refers to, and the host resolves gutter arrows and Go
+# to Definition from its in-memory graph without calling the plugin again.
+# The interactive providers above stay as the fallback while the index builds.
 [[contributes.documentIndexers]]
-extensions = ["xml", "java"]
+extensions = ["xml", "java", "kt"]
 
 # Search Everywhere: a query of `namespace.id` (or a bare statement id, or a
 # namespace) lists the matching MyBatis statements and jumps to the id's

@@ -6,9 +6,17 @@
 
 简体中文 · <a href="README.en.md">English</a>
 
+## 语言支持
+
+| 语言 | 支持范围 |
+|---|---|
+| Java | mapper 接口跳转、注解 SQL(`#{…}`/`${…}`)跳转与补全、`@ResultMap`、按名语句调用、补全语句 id |
+| Kotlin | mapper 接口跳转(行号槽箭头 + Go to Definition,0.7.1 起) |
+| XML | mapper XML:语句、resultMap、`<sql>`/`<include>` 的跳转与 id 补全,`#{参数}` 补全 |
+
 ## 功能
 
-- **Mapper ↔ XML 双向跳转** — mapper 接口(`com.acme.UserMapper`)与 `<mapper namespace="com.acme.UserMapper">` 的 XML 互相指向:命名空间、方法、语句 id 上都有行号槽箭头和 Go to Definition。
+- **Mapper ↔ XML 双向跳转** — mapper 接口(`com.acme.UserMapper`)与 `<mapper namespace="com.acme.UserMapper">` 的 XML 互相指向:命名空间、方法、语句 id 上都有行号槽箭头和 Go to Definition。接口可以用 Java 或 Kotlin 编写。
 - **结果映射** — `@ResultMap` 跳到 `@Results(id)` 或 XML `<resultMap>`;XML 里的 `resultMap=` / `extends` 也能跳。
 - **sql 片段** — `<include refid="…">` 跳到 `<sql id>`,并支持 refid 补全。
 - **注解 SQL** — `@Select` / `@Insert` / `@Update` / `@Delete` 里的 `#{…}` / `${…}` 跳到 `@Param` / 方法参数并支持补全;纯注解 mapper 不需要 XML。
@@ -43,6 +51,7 @@ openidea-plugin link .
 
 ## 更新日志(摘要)
 
+- **0.7.1** — Kotlin mapper 接口:接口用 Kotlin 编写时,行号槽箭头与 Go to Definition 同样可用,编辑器内与后台索引均生效。
 - **0.7.0** — 搜索框定位语句:输入 `命名空间.id` 直接跳到 mapper XML 里的语句位置,提供独立的 MyBatis Statements 标签页。
 - **0.6.0** — 全项目后台索引:每个 mapper XML、mapper 接口和语句调用都从宿主索引获得行号槽箭头与 Go to Definition;编辑器提示索引进行中。
 - **0.5.2 / 0.5.1** — 同一 mapper 的多次调用只解析一次 XML;命名空间→XML 索引随项目切换/正常退出持久化,下次启动恢复。

@@ -1,5 +1,9 @@
 # What's New
 
+## 0.7.1
+
+- **Kotlin mapper interfaces** — gutter arrows and Go to Definition now work when the mapper interface is written in Kotlin: methods link to the XML statements, the XML's namespace and statement ids jump back to the Kotlin declaration, and `#{…}` completion in the XML sees the Kotlin parameters (including `@Param("…")`). Interfaces in files named unlike the interface are found by a project search, and the background index covers `.kt` files too.
+
 ## 0.7.0
 
 - **Search Everywhere** — type `namespace.id` (e.g. `com.acme.UserMapper.findById`) into the search box to jump straight to the statement's position in the mapper XML. The plugin adds its own **MyBatis Statements** tab, so its results stay out of the All tab.

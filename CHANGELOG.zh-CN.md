@@ -1,5 +1,9 @@
 # 更新日志
 
+## 0.7.1
+
+- **Kotlin mapper 接口** — mapper 接口用 Kotlin 编写时,行号槽箭头与 Go to Definition 同样可用:方法跳到 XML 语句,XML 的命名空间与语句 id 跳回 Kotlin 声明,XML 里的 `#{…}` 补全也能看到 Kotlin 参数(含 `@Param("…")`)。与接口不同名的文件通过项目搜索查找,后台索引同样覆盖 `.kt` 文件。
+
 ## 0.7.0
 
 - **搜索框定位语句** — 在搜索框输入 `命名空间.id`(如 `com.acme.UserMapper.findById`),直接跳到该语句在 mapper XML 中的位置。插件提供独立的 **MyBatis Statements** 标签页,结果不会混进 All 页。
