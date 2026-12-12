@@ -1454,15 +1454,21 @@ fn java_declarations(text: &str) -> Vec<Declared> {
                         // keyword — no type is named `class`.
                         && !TYPE_KEYWORDS.contains(&type_name.as_str())
                     {
-                        let d = Declared::new(word, type_name, position(text, i));
+                        let mut d = Declared::new(word, type_name, position(text, i));
                         // A parameter ends its pairing with `)`/`,`; its scope
                         // is the method body's block, opened at the next `{`
                         // (the `(` arm below notes which declaration awaits).
-                        // A local (before `=`/`;`) and a field (before `;`/`=`
-                        // at class depth) keep the shapes their terminators
-                        // give them below.
+                        // A local (`=`, `;`, for-each `:` inside a body) is
+                        // bound to the block open around it right here — a
+                        // local never survives its method/an inner block, so
+                        // it must not stay file-wide and shadow the field in
+                        // a later method.
                         if matches!(bytes.get(m), Some(b')' | b',')) {
                             await_bodies.push(out.len());
+                        } else if depth >= 2
+                            && let Some(&open) = opens.last()
+                        {
+                            d = d.in_block(open, Position::new(u32::MAX, 0));
                         }
                         out.push(d);
                     }
@@ -5280,6 +5286,55 @@ mod tests {
             "audits() names its parameter's mapper, users() the field's again: {markers:?}"
         );
         // The index path: the two sites publish different mappers' keys.
+        let edges = n.index(&indexed("/project/src/main/java/com/acme/Service.java", SVC));
+        let (_, refs, _) = keys(&edges);
+        assert_eq!(
+            refs.iter().filter(|k| k.starts_with("tstmt:")).map(|k| k.as_str()).collect::<Vec<_>>(),
+            ["tstmt:AuditMapper.findById#", "tstmt:UserMapper.findById#"],
+            "the background index scopes the same way: {refs:?}"
+        );
+    }
+
+    /// A local stops shadowing a field when its block ends, like a parameter
+    /// does: `AuditMapper mapper = audit;` inside `audits()` must not be what
+    /// `users()`'s `mapper.findById(2)` sees — that call belongs to the
+    /// `UserMapper` field again. A local is bound to the block open around it
+    /// the moment it is scanned (no body-brace await), so even a local in an
+    /// inner block dies with that block.
+    #[test]
+    fn restores_a_field_after_a_shadowing_local_ends() {
+        const SVC: &str = "class Service {\n    private UserMapper mapper;\n    void audits(AuditMapper audit) {\n        AuditMapper mapper = audit;\n        mapper.findById(1);\n    }\n    void users() { mapper.findById(2); }\n}\n";
+        // The scanner alone: the local's block closes with `audits()`'s body,
+        // the field stays file-wide.
+        let decls = java_declarations(SVC);
+        let local = decls.iter().find(|d| d.type_name == "AuditMapper" && d.name == "mapper");
+        assert!(local.is_some(), "the local is scanned: {decls:?}");
+        assert_eq!(local.unwrap().block, Some((2, 5)), "the local lives to its method body's close: {decls:?}");
+        let field = decls.iter().find(|d| d.type_name == "UserMapper" && d.name == "mapper");
+        assert_eq!(field.map(|d| d.block), Some(None), "the field is file-wide: {decls:?}");
+        // The call in `users()` (line 6) sees the field, not the dead local.
+        assert_eq!(
+            visible_declaration(&decls, "mapper", Position::new(6, 22)).map(|d| d.type_name.as_str()),
+            Some("UserMapper"),
+            "the field is visible again after the local's method ends"
+        );
+        // The provider path: `users()`'s call links to UserMapper.xml.
+        let host = MockHost::install();
+        host.add_file("src/main/java/com/acme/UserMapper.java", JAVA);
+        host.add_file("src/main/java/com/acme/AuditMapper.java", AUDIT_JAVA);
+        host.add_file("src/main/java/com/acme/Service.java", SVC);
+        add_mapper(&host, "src/main/resources/mapper/UserMapper.xml", XML);
+        add_mapper(&host, "src/main/resources/mapper/AuditMapper.xml", AUDIT_XML);
+        host.add_file("pom.xml", "<project/>");
+        let mut n = Navigator::default();
+        let svc = doc("/project/src/main/java/com/acme/Service.java", "java", SVC);
+        let markers = n.line_markers(&svc);
+        assert_eq!(
+            markers.iter().map(|m| m.tooltip.as_str()).collect::<Vec<_>>(),
+            ["Go to AuditMapper.xml: findById", "Go to UserMapper.xml: findById"],
+            "audits() names its local's mapper, users() the field's again: {markers:?}"
+        );
+        // The index path: `users()`'s site publishes UserMapper's key.
         let edges = n.index(&indexed("/project/src/main/java/com/acme/Service.java", SVC));
         let (_, refs, _) = keys(&edges);
         assert_eq!(
