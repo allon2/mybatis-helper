@@ -1,5 +1,14 @@
 # What's New
 
+## 0.7.2
+
+- **Typed call navigation** — `userMapper.findById(id)` in an ordinary class (a service) jumps straight to the `<select id="findById">` in the mapper XML: a gutter arrow on the call line and Go to Definition on the method name, no detour through `Mapper.java`. The receiver's declared type in the same file (`private UserMapper userMapper;` — field, constructor/`@Autowired` parameter or local) names the interface; Java and Kotlin services both work. Like MybatisX, but without leaving the service.
+- **Type navigation** — `resultType`/`parameterType` on statements, `type` on resultMaps and `javaType`/`ofType` on nested mappings jump to the Java class's declaration, in the editor and from the background index. A fully qualified name resolves to its exact class; a bare name (`resultType="User"`) matches every same-named class, like MyBatis aliases. JDK/runtime classes (`java.util.HashMap`, `kotlin.*`, …) have no project source to jump to, so they link nowhere — without spending the lookup budget a following project class still needs.
+- **Property navigation** — `property="…"` on `<id>`/`<result>`/`<association>`/`<collection>` jumps to the field or getter of the class the enclosing `type=`/`ofType=`/`parameterType` named; a getter counts as the field it returns.
+- **Nested statement calls** — `<association select="…">` / `<collection select="…">` jump to the named statement: a bare id within this namespace, a dotted one in another mapper's.
+- **OGNL navigation** — the first identifier of `<if test>` / `<when test>` / `<bind value>` / `<foreach collection>` jumps to the parameter type's property (`user.age > 18` links `user`); string literals and `@Class@method` static references link nowhere.
+- **One namespace, several XMLs** — a namespace split over `mapper/Foo.xml` plus hand-written `mapper/extend/Foo.xml` (the common generator layout) now resolves whole: interface methods get arrows into *both* files, each pointing at the file that really defines the id; statement calls, `resultMap=`/`select=` references and Search Everywhere list statements across all of the namespace's files too. Before, only the first file found was kept, so the extend file's statements had no arrows.
+
 ## 0.7.1
 
 - **Kotlin mapper interfaces** — gutter arrows and Go to Definition now work when the mapper interface is written in Kotlin: methods link to the XML statements, the XML's namespace and statement ids jump back to the Kotlin declaration, and `#{…}` completion in the XML sees the Kotlin parameters (including `@Param("…")`). Interfaces in files named unlike the interface are found by a project search, and the background index covers `.kt` files too.

@@ -8,6 +8,12 @@
 //! "com.acme.UserMapper.findById", params)`) get the same navigation: the
 //! string literal jumps to the XML statement's `id` and its line gets a gutter
 //! arrow. See `parse_calls` and `call_links`.
+//!
+//! Typed statement calls get it too, without the string: `userMapper.findById(
+//! id)` in a service jumps from the method name straight to the XML statement
+//! — the receiver's declared type in the same file (a field, a parameter or a
+//! local) names the mapper interface, no detour through Mapper.java. See
+//! `call_sites` and `call_site_links`.
 
 use openidea_plugin::indexing::{Anchor as IndexAnchor, Document as IndexedDocument, DocumentIndexer, Edges};
 use openidea_plugin::providers::{CompletionItem, CompletionKind, Document, LineMarker, Providers};
@@ -33,7 +39,8 @@ const CLEAN_KEY: &str = "clean-exit";
 const MAX_INDEXED: usize = 1024;
 /// Other mappers one file's references are looked up in (each is a search).
 const MAX_OTHER_MAPPERS: usize = 32;
-/// Files declaring one namespace that are tried (normally one).
+/// Files declaring one namespace that are tried (normally one; a generator's
+/// `mapper/` + hand-written `mapper/extend/` split makes several).
 const MAX_MAPPERS: u32 = 64;
 /// Distinct namespaces one editor call may resolve from scratch (each may
 /// search the project); the rest wait for the next call, which finds the
@@ -44,7 +51,36 @@ const MAX_CALL_LOOKUPS: usize = 8;
 /// A session touching more XMLs than this starts over, so the memory stays
 /// bounded; the next read parses the file again.
 const MAX_PARSED: usize = 256;
+/// Java types one file's `type=` references are looked up from scratch (each
+/// is a project search); the rest miss until a later call, which finds the
+/// earlier ones cached.
+const MAX_TYPES: usize = 16;
+/// Package prefixes the JDK (and Kotlin) runtime owns: a dotted type name
+/// under one of them (`parameterType="java.util.HashMap"`) resolves from the
+/// classpath at runtime and can have no project source to navigate to, so it
+/// is skipped before any search — and never spends the bare-name budget a
+/// following project class still needs. Each prefix ends in `.`, so
+/// `com.sunyard` does not read as `com.sun`.
+const JDK_PACKAGES: [&str; 10] = [
+    "java.", "javax.", "jdk.", "sun.", "com.sun.", "org.w3c.", "org.xml.", "org.ietf.", "org.omg.", "kotlin.",
+];
 const STATEMENTS: [&str; 4] = ["select", "insert", "update", "delete"];
+
+/// The index-key prefix of a statement call by method name on a receiver whose
+/// declared type is a simple name: `userMapper.findById(id)` in a service
+/// publishes `tstmt:UserMapper.findById#` (the receiver's type as written, no
+/// package), and the mapper XML's statement defines the same key — the file
+/// holding the call cannot know the interface's package, so the key is under
+/// the simple name both sides agree on. A dotted receiver type publishes the
+/// full `stmt:` key instead. The `t` distinguishes them from the string-call
+/// keys a class may also publish for the same statement.
+const TYPED_STMT_PREFIX: &str = "tstmt:";
+
+/// Typed call sites one editor call may resolve from scratch (each may look up
+/// the receiver's type file, read and parse it). Like [`MAX_CALL_LOOKUPS`] but
+/// for `call_site_links`: a service injecting dozens of mappers resolves the
+/// first few per call, the rest on the next one (which finds these cached).
+const MAX_CALL_SITES: usize = 16;
 
 /// A named thing and where its name is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +106,39 @@ pub struct MapperXml {
     pub extends_refs: Vec<Named>,
     /// `<include refid="…">` values.
     pub include_refs: Vec<Named>,
+    /// Java type names of `resultType="…"`, `parameterType="…"`,
+    /// `<resultMap type="…">`, `javaType="…"` and `ofType="…"` — references
+    /// to a class the Java side defines (`type:{fqn}#` keys).
+    pub type_refs: Vec<Named>,
+    /// `property="…"` values on `<id>`, `<result>`, `<association>`,
+    /// `<collection>`, `<arg>`, `<idArg>` — references to a field or getter
+    /// of their resultMap's type.
+    pub properties: Vec<Named>,
+    /// The enclosing resultMap/statement's type for each entry of
+    /// `properties` — parallel lengths; `None` when no enclosing tag named a
+    /// type (the property then resolves by name alone, if at all).
+    pub property_owners: Vec<Option<String>>,
+    /// Nested statement calls: `select="…"` on `<association>` /
+    /// `<collection>` — a `namespace.id` or bare id naming another statement.
+    pub select_refs: Vec<Named>,
+    /// `<if test>`, `<when test>` and `<bind value>` OGNL expressions, and
+    /// `<foreach collection>`: references to properties of the statement's
+    /// parameter type (the first segment of a dotted path). The owner of each
+    /// entry is the last type named before it, like `property_owners`.
+    pub ognl_refs: Vec<Named>,
+    /// The enclosing resultMap/statement's type for each entry of
+    /// `ognl_refs` — parallel lengths; `None` when no enclosing tag named a
+    /// type.
+    pub ognl_owners: Vec<Option<String>>,
+}
+
+/// Which id list an `anchor_target` reference names: `<resultMap id>`,
+/// `<sql id>` or a statement's `<select|insert|update|delete id>`.
+#[derive(Clone, Copy)]
+enum Family {
+    ResultMap,
+    Sql,
+    Statement,
 }
 
 /// A method parameter: its effective name (`@Param("…")` wins) and where that
@@ -81,9 +150,8 @@ pub struct Param {
 }
 
 /// `#{…}` / `${…}` inside one method's `@Select`/`@Insert`/`@Update`/`@Delete`
-/// SQL strings: `method` indexes `MapperInterface::methods`, `strings` covers the
-
-/// SQL string literals, each `Named` in `params` covers one whole `#{…}` /
+/// SQL strings: `method` indexes `MapperInterface::methods`, `strings` covers
+/// the SQL string literals, each `Named` in `params` covers one whole `#{…}` /
 /// `${…}` match.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnnotationSql {
@@ -173,6 +241,13 @@ pub fn parse_xml(text: &str) -> MapperXml {
     let mut out = MapperXml::default();
     let mut positions = Positions::new(text);
     let mut at = 0;
+    // The type the `property="…"` and OGNL attributes of the tags now being
+    // scanned belong to: the last `<resultMap type="…">` seen (properties
+    // belong to the resultMap's class), updated as the scan walks the file.
+    // An OGNL expression's properties belong to the statement's
+    // `parameterType`, which usually is the same class; when no type is known
+    // the owner is `None` and the property resolves by name alone.
+    let mut owner: Option<String> = None;
     while let Some(i) = text[at..].find('<') {
         let start = at + i + 1;
         at = start;
@@ -224,6 +299,10 @@ pub fn parse_xml(text: &str) -> MapperXml {
             if let Some(r) = named("resultMap") {
                 out.result_map_refs.push(r);
             }
+            if let Some(t) = named("resultType").or_else(|| named("parameterType")) {
+                out.type_refs.push(t.clone());
+                owner = Some(t.name);
+            }
         } else if name == "resultMap" {
             if let Some(id) = named("id") {
                 out.result_maps.push(id);
@@ -235,9 +314,45 @@ pub fn parse_xml(text: &str) -> MapperXml {
                 // `<association resultMap="…">` and friends nest inside resultMaps.
                 out.result_map_refs.push(r);
             }
+            if let Some(t) = named("type") {
+                out.type_refs.push(t.clone());
+                owner = Some(t.name);
+            }
         } else if name == "association" || name == "collection" || name == "case" {
             if let Some(r) = named("resultMap") {
                 out.result_map_refs.push(r);
+            }
+            // The tag's own `property` names a field of the *enclosing* type
+            // (`<collection property="items">` sets `Order.items`), so it is
+            // captured before the tag's `ofType`/`javaType` re-owns below.
+            if let Some(p) = named("property") {
+                out.properties.push(p);
+                out.property_owners.push(owner.clone());
+            }
+            if let Some(t) = named("ofType").or_else(|| named("javaType")) {
+                out.type_refs.push(t.clone());
+                // A nested collection's items are of the ofType class: its
+                // own `property="…"` values (on `<result>` children) name
+                // fields of *that* class, not the outer resultMap's.
+                owner = Some(t.name);
+            }
+            if let Some(s) = named("select") {
+                out.select_refs.push(s);
+            }
+        } else if name == "id" || name == "result" || name == "arg" || name == "idArg" {
+            if let Some(p) = named("property") {
+                out.properties.push(p);
+                out.property_owners.push(owner.clone());
+            }
+        } else if name == "if" || name == "when" || name == "bind" {
+            if let Some(e) = named("test").or_else(|| named("value")) {
+                out.ognl_refs.push(e);
+                out.ognl_owners.push(owner.clone());
+            }
+        } else if name == "foreach" {
+            if let Some(c) = named("collection") {
+                out.ognl_refs.push(c);
+                out.ognl_owners.push(owner.clone());
             }
         } else if name == "sql" {
             if let Some(id) = named("id") {
@@ -745,6 +860,269 @@ pub fn parse_java(text: &str) -> MapperInterface {
     MapperInterface { name, decl, methods, annotation_sql, result_refs, result_ids }
 }
 
+/// The declaration range of the type `simple` in a Java source file: the name
+/// of a `class`/`interface`/`enum`/`record` (or `@interface`) declaration
+/// whose name is exactly `simple`, at type level (not a method-local one).
+/// `None` when the file does not declare it (a same-named class elsewhere).
+fn type_declaration(text: &str, simple: &str) -> Option<Range> {
+    type_declarations(text).into_iter().find(|d| d.name == simple).map(|d| d.range)
+}
+
+/// Every type a Java (or Kotlin) source file declares at its top level (nested
+/// ones too — a scan cannot cheaply tell), each as its simple name and the
+/// name's range. Generics (`class Foo<T>`) and modifiers/annotations before
+/// the keyword are fine; strings and comments are skipped, so a class name
+/// quoted in a string never counts. The indexer prefixes these with the
+/// package line into `type:{fqn}#` keys, and publishes the simple name as its
+/// own key. `object` (a Kotlin declaration) is included; in Java it
+/// is only ever an identifier followed by a name inside a declaration, which
+/// this shape cannot produce.
+fn type_declarations(text: &str) -> Vec<Named> {
+    const KINDS: [&str; 6] = ["class", "interface", "enum", "record", "@interface", "object"];
+    let bytes = text.as_bytes();
+    let mut positions = Positions::new(text);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => i = skip_string(bytes, i),
+            b'/' if matches!(bytes.get(i + 1), Some(b'/' | b'*')) => i = skip_comment(bytes, i),
+            _ => {
+                // A candidate keyword must start a word and end before a
+                // non-word char (so `classes` never matches `class`).
+                for kind in KINDS {
+                    let kw = kind.trim_start_matches('@');
+                    if text[i..].starts_with(kind)
+                        && (i == 0 || !ident(bytes[i - 1] as char))
+                        && !text[i + kw.len()..].starts_with(|c: char| ident(c))
+                    {
+                        // The next name-like word is the type's name.
+                        let mut j = i + kw.len();
+                        while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b'&') {
+                            j += 1;
+                        }
+                        let name: String = text[j..].chars().take_while(|c| ident(*c)).collect();
+                        if !name.is_empty() {
+                            let end = j + name.len();
+                            out.push(Named { name, range: positions.range(j, end) });
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The members of the class `of` in a Java source file: each field's name and
+/// each getter's property name (`getName` → `name`), with the range of the
+/// member's own name. Strings and comments are skipped. The shape is matched
+/// cheaply, not parsed: inside the class body a field is `… name =` or `…
+/// name;`, a getter `… name(…) {…}` — its property is the identifier of the
+/// first `return <name>;` in the body (a computed getter's real field), else
+/// the getter's own name decapitalized. Nested braces (initializers, inner
+/// classes) deepen and their contents are skipped, so an inner class's
+/// `name =` assignments do not count as fields.
+pub fn class_members(text: &str, of: &str) -> Vec<Named> {
+    let Some(decl) = type_declarations(text).into_iter().find(|d| d.name == of) else {
+        return Vec::new();
+    };
+    let bytes = text.as_bytes();
+    // The class body starts at the first `{` past the name (generics and
+    // `extends`/`implements` clauses come before it; a `class` matched inside
+    // a string was already skipped by `type_declarations`). `Named` ranges
+    // hold positions, so the byte offset comes back through `offset`.
+    let name_end = offset(text, decl.range.end).unwrap_or(0);
+    let Some(open) = bytes[name_end..].iter().position(|b| *b == b'{').map(|p| name_end + p) else {
+        return Vec::new();
+    };
+    let mut positions = Positions::new(text);
+    let mut out: Vec<Named> = Vec::new();
+    let mut seen = BTreeSet::new();
+    // Walk the class body. Depth 1 is the class itself; deeper braces
+    // (initializers, nested classes, method bodies) are skipped — their
+    // `name =` and `name(` shapes are not members.
+    let mut i = open + 1;
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        match bytes[i] {
+            b'"' | b'\'' => i = skip_string(bytes, i),
+            b'/' if matches!(bytes.get(i + 1), Some(b'/' | b'*')) => i = skip_comment(bytes, i),
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            b';' => i += 1,
+            _ if ident(bytes[i] as char) => {
+                // A candidate name: an ident run at member level.
+                let j = text[i..].find(|c: char| !ident(c)).map_or(text.len(), |n| i + n);
+                let name = &text[i..j];
+                let mut k = j;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                match bytes.get(k) {
+                    // `name =` (a field with an initializer) or `name;`
+                    // (without) at member level: a field declaration's own
+                    // name. `foo.bar =` (deeper ident) does not reach here —
+                    // only the run after `;`/`{`/`}` does.
+                    Some(b'=' | b';') if depth == 1 && !name.is_empty() => {
+                        if seen.insert(name.to_owned()) {
+                            out.push(Named { name: name.to_owned(), range: positions.range(i, j) });
+                        }
+                        i = j;
+                    }
+                    // `name(` at member level: a method. A getter `getX`/`isX`
+                    // names the property `x`; the identifier of the body's
+                    // first `return x;` is preferred (a computed getter
+                    // returns its real field).
+                    Some(b'(')
+                        if depth == 1 && (name.starts_with("get") || name.starts_with("is")) && name.len() > 3 =>
+                    {
+                        // The parameter list's matching `)`, then the body.
+                        let mut p = 1usize;
+                        let mut m = k + 1;
+                        while m < bytes.len() && p > 0 {
+                            match bytes[m] {
+                                b'(' => p += 1,
+                                b')' => p -= 1,
+                                b'"' | b'\'' => m = skip_string(bytes, m),
+                                b'/' if matches!(bytes.get(m + 1), Some(b'/' | b'*')) => m = skip_comment(bytes, m),
+                                _ => {}
+                            }
+                            if p > 0 {
+                                m += 1;
+                            }
+                        }
+                        let head = if name.starts_with("get") { 3 } else { 2 };
+                        let (s, e) = if bytes.get(m + 1) == Some(&b'{') {
+                            let close = find_matching_brace(bytes, m + 1);
+                            returned_name(&text[m + 1..close]).map_or((i + head, j), |(s, e)| (m + 1 + s, m + 1 + e))
+                        } else {
+                            (i + head, j)
+                        };
+                        let prop = text[s..e].chars().map(|c| c.to_ascii_lowercase()).collect::<String>();
+                        if seen.insert(prop.clone()) {
+                            out.push(Named { name: prop, range: positions.range(s, e) });
+                        }
+                        i = j;
+                    }
+                    _ => i = j,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// The first identifier of an OGNL expression — the parameter property the
+/// expression reads first: `name != null` → `name` at 0, `user.age > 18` →
+/// `user`, `ids.size() > 0` → `ids`. String literals (`'%' + user.name`) and
+/// the entities an attribute value holds unexpanded (`&quot;user&quot;`,
+/// `&gt;`) are stepped over, so a name inside either is never the root; a
+/// static reference `@com.acme.Util@ok()` names a class, not a property —
+/// nothing. Returned with the identifier's offset in characters, the
+/// editor's columns, ready to anchor a link on the identifier itself.
+pub fn ognl_root(expr: &str) -> Option<(usize, String)> {
+    let mut rest = expr;
+    let mut col = 0usize;
+    let mut at_static = false;
+    loop {
+        let Some(c) = rest.chars().next() else { return None };
+        let next = match c {
+            // A string literal up to its closing quote; unterminated: nothing.
+            '\'' | '"' => &rest[rest[1..].find(c)? + 2..],
+            // An entity-encoded quote (`&quot;…&quot;`, the shape an XML
+            // attribute holds) pairs like a raw one; any other entity
+            // (`&gt;`, `&amp;`) is noise up to its `;`.
+            '&' => {
+                let mark = ["&quot;", "&apos;"].into_iter().find(|q| rest.starts_with(*q));
+                match mark {
+                    Some(mark) => {
+                        let body = &rest[mark.len()..];
+                        &body[body.find(mark)? + mark.len()..]
+                    }
+                    None => &rest[rest.find(';')? + 1..],
+                }
+            }
+            _ if ident(c) => {
+                let end = rest.find(|c: char| !ident(c)).unwrap_or(rest.len());
+                // A run starting with a digit is a number, not a property.
+                if c.is_ascii_digit() {
+                    col += rest[..end].chars().count();
+                    at_static = false;
+                    rest = &rest[end..];
+                    continue;
+                }
+                // An identifier right after `@` is a static reference.
+                if at_static {
+                    return None;
+                }
+                return Some((col, rest[..end].to_owned()));
+            }
+            _ => &rest[c.len_utf8()..],
+        };
+        let taken = &rest[..rest.len() - next.len()];
+        col += taken.chars().count();
+        at_static = taken.ends_with('@');
+        rest = next;
+    }
+}
+
+/// The offset just past the `}` matching the `{` at `open`.
+fn find_matching_brace(bytes: &[u8], open: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => i = skip_string(bytes, i),
+            b'/' if matches!(bytes.get(i + 1), Some(b'/' | b'*')) => i = skip_comment(bytes, i),
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// The identifier of the first `return <ident>;` in `body`, with the id's
+/// start and end offsets in `body`. `None` when there is none (an abstract
+/// getter, one returning an expression, an empty body).
+fn returned_name(body: &str) -> Option<(usize, usize)> {
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while let Some(at) = body[i..].find("return ") {
+        let start = i + at + 7;
+        let name: String = body[start..].chars().take_while(|c| ident(*c)).collect();
+        if name.is_empty() {
+            i = start;
+            continue;
+        }
+        let end = start + name.len();
+        let mut k = end;
+        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        if bytes.get(k) == Some(&b';') {
+            return Some((start, end));
+        }
+        i = end;
+    }
+    None
+}
+
 /// Statement-call methods: `session.selectList("ns.id", …)` and friends.
 /// The default of the `callMethods` setting (Statement Calls settings page),
 /// which the user can extend.
@@ -852,6 +1230,219 @@ pub fn parse_calls(text: &str, methods: &[String], classes: &[String]) -> Vec<Ca
                     }
                 }
                 i = j;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// One typed call site: `receiver.method(` — the method name's text and range
+/// (`name` covers just the identifier, so the link sits on it, Ctrl+click
+/// friendly), and the receiver chain's text for the declaration lookup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallSite {
+    pub receiver: String,
+    pub name: String,
+    pub range: Range,
+}
+
+/// A declaration of the same file: `Type name` (a field, a parameter or a
+/// local) or a Kotlin `name: Type`, with the type's text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Declared {
+    name: String,
+    type_name: String,
+}
+
+/// The typed call sites of a Java (or Kotlin) service: each `<receiver>.<method>(
+/// ` whose method is not one of the string-call methods (those are `parse_calls`'s
+/// business — a `session.selectList("ns.id")` is never a mapper method), nor a
+/// control-flow keyword (`if`, `for`, `return`, …) or literal (`new`, `super`).
+/// Comments and strings are skipped, as in `parse_calls`. The receiver is kept
+/// whole (`this.userMapper` — the declaration lookup matches its last segment);
+/// a bare call (`foo(`) has no receiver and does not count, nor does a call on
+/// a result chain (`mapper.findById(id).getName()`, whose receiver is the
+/// return value — only the innermost `x.y(` sites are listed, `y`'s receiver
+/// being the plain name `mapper`). The string-call methods (`selectList` and
+/// friends) are *not* excluded: `userMapper.insert(u)` is a typed call on a
+/// declared mapper, and the two features gate differently (a string literal
+/// argument vs a declared type), so they cannot claim the same site.
+pub fn parse_call_sites(text: &str) -> Vec<CallSite> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => i = skip_string(bytes, i),
+            b'/' if matches!(bytes.get(i + 1), Some(b'/' | b'*')) => i = skip_comment(bytes, i),
+            // ASCII only, as in `parse_calls`: a byte inside a multibyte code
+            // point is no char boundary, and no method name starts non-ASCII.
+            _ if bytes[i].is_ascii() && ident(bytes[i] as char) => {
+                let j = text[i..].char_indices().find(|&(_, c)| !ident(c)).map_or(text.len(), |(n, _)| i + n);
+                let word = &text[i..j];
+                let mut k = j;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                // `word(` — a method name only when a `.` directly precedes
+                // it: a declaration (`public User find(`) has its return type
+                // there, a call (`userMapper.find(`) the dot. The receiver is
+                // the `x.y` chain before that dot (`receiver_chain`'s shape,
+                // ending at the dot) — control-flow heads (`return`, `this`)
+                // match no declaration, so they drop out here.
+                if bytes.get(k) == Some(&b'(') && !CONTROL_WORDS.contains(&word) {
+                    let mut p = i;
+                    while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                        p -= 1;
+                    }
+                    if p > 0 && bytes[p - 1] == b'.' {
+                        // The chain may read as `return.mapper` (`return
+                        // mapper.find(x)`) — harmless: the head names no
+                        // declared value and the lookup matches the chain's
+                        // *tail*, the real receiver. `this.` keeps its field
+                        // (`this.userMapper` → `userMapper`).
+                        if let Some(receiver) = receiver_chain(text, i) {
+                            let range = Range::new(position(text, i), position(text, j));
+                            out.push(CallSite { receiver, name: word.to_owned(), range });
+                        }
+                    }
+                }
+                i = j;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// Words that start a statement, not a call: an `if(` / `for(` / `return(x)`
+/// shape is control flow, `new`/`super` are language literals; none may name a
+/// mapper method (a mapper method is never lowercase-keyword shaped — and even
+/// if a user wrote one, a missed arrow is the safe loss). `this` is here too —
+/// `this.foo(` is a legal call *method-name* shape to skip as a bare word —
+/// but a receiver chain's head of `this` is kept (see `parse_call_sites`).
+const CONTROL_WORDS: [&str; 12] = ["if", "for", "while", "switch", "catch", "return", "new", "super", "this", "throw", "assert", "do"];
+
+/// Words that read as a declaration's *type* in `java_declarations`'s pairing
+/// but declare a type themselves, not a value: `class S {` pairs `(S, class)`.
+/// The declared-name lookup would never match a value named `S` typed `class`
+/// — but the false pair would shadow nothing; skipping it keeps the output
+/// honest. `record`/`enum`/`interface` before a name pair the same way.
+const TYPE_KEYWORDS: [&str; 4] = ["class", "interface", "enum", "record"];
+
+/// The declarations of a Java file that name a mapper-typed value: `Type name`
+/// in every shape the single pass meets — a field (`private UserMapper
+/// userMapper;`, with modifiers/annotations before the type), a parameter
+/// (`(UserMapper userMapper)`), a local (`UserMapper mapper = …`) or a
+/// for-each (`for (UserMapper m : list)`). The pass walks identifier runs and
+/// pairs each run with the one before it: when `prev run` are separated by
+/// whitespace only and the run after `name` ends the declaration (`;` `)` `,`
+/// `=` `{` or a `:` of a for-each), the pair is a `Type name` declaration —
+/// `private` then reads as the type and `UserMapper` as the name, but the
+/// *next* pairing (`UserMapper userMapper;`) is the real one and wins; the
+/// false pair (`private UserMapper` followed by the identifier
+/// `userMapper`, no terminator) fails its check and is dropped. A
+/// `receiver.method` shape never pairs: the `.` between the runs is not
+/// whitespace.
+fn java_declarations(text: &str) -> Vec<Declared> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    // The previous identifier run's text, when the gap to the current one is
+    // whitespace only (a `.` or any other joiner resets it to `None`).
+    let mut prev: Option<String> = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                i = skip_string(bytes, i);
+                prev = None;
+            }
+            b'/' if matches!(bytes.get(i + 1), Some(b'/' | b'*')) => {
+                i = skip_comment(bytes, i);
+                prev = None;
+            }
+            _ if bytes[i].is_ascii() && ident(bytes[i] as char) => {
+                let j = text[i..].char_indices().find(|&(_, c)| !ident(c)).map_or(text.len(), |(n, _)| i + n);
+                let word = &text[i..j];
+                if let Some(type_name) = &prev {
+                    // The declared value follows the name: `;` `)` `,` `=`
+                    // `{` (a field, a parameter, a local, a record component)
+                    // or `:` (a for-each). Anything else (`userMapper.find`,
+                    // `new UserMapper(`) is no declaration.
+                    let mut m = j;
+                    while m < bytes.len() && bytes[m].is_ascii_whitespace() {
+                        m += 1;
+                    }
+                    if matches!(bytes.get(m), Some(b';' | b')' | b',' | b'=' | b'{' | b':'))
+                        // `class S` / `interface I` pair their name with the
+                        // keyword — no type is named `class`.
+                        && !TYPE_KEYWORDS.contains(&type_name.as_str())
+                    {
+                        out.push(Declared { name: word.to_owned(), type_name: type_name.clone() });
+                    }
+                }
+                prev = Some(word.to_owned());
+                i = j;
+            }
+            b'.' => {
+                prev = None;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+                if !bytes[i - 1].is_ascii_whitespace() {
+                    prev = None;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The declarations of a Kotlin file: `name: Type` (a property, a parameter or
+/// a local — the colon decides), with the type's last dotted segment as its
+/// text (`userMapper: UserMapper`), and the type may close with `?` (nullable)
+/// or generics (`Mapper<User>` — the `>` stops the scan, which only needs the
+/// segment before any `<`).
+fn kotlin_declarations(text: &str) -> Vec<Declared> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => i = skip_string(bytes, i),
+            b'/' if matches!(bytes.get(i + 1), Some(b'/' | b'*')) => i = skip_comment(bytes, i),
+            _ if bytes[i].is_ascii() && ident(bytes[i] as char) => {
+                let j = text[i..].char_indices().find(|&(_, c)| !ident(c)).map_or(text.len(), |(n, _)| i + n);
+                let mut k = j;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                // `name: Type` — the colon right after whitespace. Everything
+                // up to the shape's end (`,`, `)`, `=`, `{`, newline…) is the
+                // type; its last identifier run is the type's name, so a
+                // dotted FQN and nullable/generic tails all reduce right.
+                if bytes.get(k) == Some(&b':') {
+                    let name = &text[i..j];
+                    let mut m = k + 1;
+                    let mut type_end = m;
+                    while m < bytes.len()
+                        && (ident(bytes[m] as char) || bytes[m] == b'.' || bytes[m] == b'<' || bytes[m] == b'>' || bytes[m] == b'?' || bytes[m].is_ascii_whitespace())
+                        && bytes[m] != b'\n'
+                    {
+                        if !bytes[m].is_ascii_whitespace() {
+                            type_end = m + 1;
+                        }
+                        m += 1;
+                    }
+                    if let Some((type_name, _, _)) = last_ident(&text[k + 1..type_end]) {
+                        out.push(Declared { name: name.to_owned(), type_name });
+                    }
+                    i = type_end.max(j);
+                } else {
+                    i = j;
+                }
             }
             _ => i += 1,
         }
@@ -986,16 +1577,17 @@ fn fingerprint(text: &str) -> (usize, u64) {
 /// drops entries whose file moved or died while the IDE was off).
 #[derive(Default, Serialize, Deserialize)]
 struct SavedIndex {
-    /// project root → namespace → XML path.
-    roots: BTreeMap<String, BTreeMap<String, String>>,
+    /// project root → namespace → the XML paths mapping it (a namespace may
+    /// be split over several files).
+    roots: BTreeMap<String, BTreeMap<String, Vec<String>>>,
 }
 
 #[derive(Default)]
 pub struct Navigator {
-    /// project root → namespace → (when it was looked up, the XML mapping it, if any).
-    /// Started from [`Navigator::load_index`] (the storage copy, when the last
-    /// exit was clean) and saved back by [`Navigator::save_index`].
-    xml_index: BTreeMap<String, BTreeMap<String, (Instant, Option<String>)>>,
+    /// project root → namespace → (when it was looked up, the XMLs mapping it,
+    /// if any). Started from [`Navigator::load_index`] (the storage copy, when
+    /// the last exit was clean) and saved back by [`Navigator::save_index`].
+    xml_index: BTreeMap<String, BTreeMap<String, (Instant, Option<Vec<String>>)>>,
     /// The Kotlin interface of a namespace, cached per root like `xml_index`
     /// (a Kotlin file may be named unlike the interface, which only a search
     /// finds; see [`Navigator::interface_for`]). Not persisted: it is rebuilt
@@ -1010,6 +1602,13 @@ pub struct Navigator {
     parsed: BTreeMap<String, CachedXml>,
     /// Other mappers looked up for the file being linked (see [`MAX_OTHER_MAPPERS`]).
     other_mappers: BTreeSet<String>,
+    /// Java types looked up for the file being linked (see [`MAX_TYPES`]).
+    types: BTreeSet<String>,
+    /// Java classes whose members were read for the file being linked, with
+    /// their file and member lists: one file read serves all the properties
+    /// of one resultMap (`<id>` + a dozen `<result>`s), and the map is
+    /// dropped when the next editor call starts.
+    members: BTreeMap<String, (String, Vec<Named>)>,
     /// The user's call methods (the `callMethods` setting), `None` until the
     /// first read; `load_call_methods` fills it, `handle_events` clears it.
     call_methods: Option<Vec<String>>,
@@ -1019,6 +1618,9 @@ pub struct Navigator {
     /// Fresh namespace lookups spent by the editor call running now; reset
     /// where each call starts (`links` / `call_links`).
     call_lookups: usize,
+    /// Mapper-interface types resolved from scratch for the editor call's
+    /// typed call sites (`call_site_links`); reset with `call_lookups`.
+    call_site_lookups: usize,
     /// The project root of the most recently opened file: when a file of
     /// another root opens, the user has switched projects and the index is
     /// persisted (see [`Navigator::on_file_opened`]).
@@ -1053,7 +1655,7 @@ impl Navigator {
         let now = Instant::now();
         for (root, entries) in saved.roots {
             self.xml_index
-                .insert(root, entries.into_iter().map(|(ns, path)| (ns, (now, Some(path)))).collect());
+                .insert(root, entries.into_iter().map(|(ns, paths)| (ns, (now, Some(paths)))).collect());
         }
     }
 
@@ -1066,9 +1668,9 @@ impl Navigator {
     fn save_index(&self) {
         let mut saved = SavedIndex::default();
         for (root, entries) in &self.xml_index {
-            let hits: BTreeMap<String, String> = entries
+            let hits: BTreeMap<String, Vec<String>> = entries
                 .iter()
-                .filter_map(|(ns, (_, path))| path.as_ref().map(|p| (ns.clone(), p.clone())))
+                .filter_map(|(ns, (_, paths))| paths.as_ref().map(|p| (ns.clone(), p.clone())))
                 .collect();
             if !hits.is_empty() {
                 saved.roots.insert(root.clone(), hits);
@@ -1122,13 +1724,16 @@ impl Navigator {
         true
     }
 
-    /// The XML mapping `namespace`: the cached path while it still maps it
-    /// (reading it tells), else the XML named like the interface
+    /// The XMLs mapping `namespace`: the cached paths while they still map it
+    /// (reading them tells), else the XMLs named like the interface
     /// (`UserMapper.xml`, which the project index answers), else a search for
-    /// its `namespace="…"`. The search reads the project's XML files and can
-    /// outlast an editor call's deadline in a large project, so it is the last
-    /// resort, and only a miss is looked up again after [`INDEX_TTL`].
-    fn xml_for(&mut self, project: &Project, namespace: &str) -> Option<(String, MapperXml)> {
+    /// its `namespace="…"`. A namespace may be split over several files — the
+    /// generator's output in `mapper/`, hand-written statements appended in
+    /// `mapper/extend/` — and all of them are returned, so statements in the
+    /// later files resolve too. The search reads the project's XML files and
+    /// can outlast an editor call's deadline in a large project, so it is the
+    /// last resort, and only a miss is looked up again after [`INDEX_TTL`].
+    fn xml_for(&mut self, project: &Project, namespace: &str) -> Vec<(String, MapperXml)> {
         self.xml_for_bounded(project, namespace, false)
     }
 
@@ -1195,27 +1800,37 @@ impl Navigator {
     /// many unknown namespaces cannot run the call out of its deadline. The
     /// XML-side lookups (`links`/`anchor_target`) are already capped by
     /// [`MAX_OTHER_MAPPERS`] and pass `false`.
-    fn xml_for_bounded(&mut self, project: &Project, namespace: &str, budgeted: bool) -> Option<(String, MapperXml)> {
-        let root = project.root().ok()?;
+    fn xml_for_bounded(&mut self, project: &Project, namespace: &str, budgeted: bool) -> Vec<(String, MapperXml)> {
+        let Ok(root) = project.root() else { return Vec::new() };
         // The indexed entry, copied out: the index is borrowed only for the
-        // lookup, not while the XML is read.
+        // lookup, not while the XMLs are read.
         let indexed = self
             .xml_index
             .get(&root)
             .and_then(|m| m.get(namespace))
-            .map(|(at, path)| (at.elapsed(), path.clone()));
+            .map(|(at, paths)| (at.elapsed(), paths.clone()));
         match indexed {
-            Some((_, Some(path))) => {
-                if let Some(xml) = Self::read_cached(&mut self.parsed, project, &path)
-                    && Self::declares(&xml, namespace)
-                {
-                    return Some((path, xml));
+            Some((_, Some(paths))) => {
+                let mut hits = Vec::new();
+                for path in &paths {
+                    if let Some(xml) = Self::read_cached(&mut self.parsed, project, path)
+                        && Self::declares(&xml, namespace)
+                    {
+                        hits.push((path.clone(), xml));
+                    }
+                    // A file moved, died or now declares another namespace:
+                    // the remaining cached ones are still returned, the whole
+                    // entry is looked up afresh below when any is lost.
                 }
-                // The file moved, died or now declares another namespace:
-                // look it up afresh below.
+                if hits.len() == paths.len() {
+                    return hits;
+                }
+                // A cached file was lost: look it up afresh below (a re-read
+                // is cheap, and the fresh lookup also rediscovers the file
+                // that changed).
             }
             Some((age, None)) if age < INDEX_TTL => {
-                return None;
+                return Vec::new();
             }
             _ => {}
         }
@@ -1223,7 +1838,7 @@ impl Navigator {
         // statement-call path one also spends the call's lookup budget: the
         // rest miss until a later call finds them cached.
         if budgeted && !self.lookup_budgeted(project, namespace) {
-            return None;
+            return Vec::new();
         }
         // A fresh lookup reads the project's files and may run a project-wide
         // search — in a large workspace (hundreds of module roots) the search
@@ -1242,25 +1857,35 @@ impl Navigator {
         } else {
             Vec::new()
         };
-        let mut hit = named.into_iter().find_map(|path| {
-            let xml = Self::read_cached(&mut self.parsed, project, &path)?;
-            Self::declares(&xml, namespace).then_some((path, xml))
-        });
-        if hit.is_none() && !self.sweep_cancelled() {
-            let found = project.search_text(&namespace_query(namespace), MAX_MAPPERS).ok()?;
-            let mut paths: Vec<&str> = found.matches.iter().map(|m| m.location.path.as_str()).collect();
-            paths.dedup();
-            hit = paths.into_iter().find_map(|path| {
-                let xml = Self::read_cached(&mut self.parsed, project, path)?;
-                Self::declares(&xml, namespace).then(|| (path.to_owned(), xml))
-            });
+        // Every candidate declaring the namespace is kept: a namespace may be
+        // split over several files (`mapper/` + `mapper/extend/`), and
+        // statements of the later ones resolve only if all are read.
+        let mut hit: Vec<(String, MapperXml)> = Vec::new();
+        let proven = |path: &str, hit: &mut Vec<(String, MapperXml)>, parsed: &mut BTreeMap<String, CachedXml>| {
+            if let Some(xml) = Self::read_cached(parsed, project, path)
+                && Self::declares(&xml, namespace)
+            {
+                hit.push((path.to_owned(), xml));
+            }
+        };
+        for path in &named {
+            proven(path, &mut hit, &mut self.parsed);
+        }
+        if hit.is_empty() && !self.sweep_cancelled() {
+            if let Ok(found) = project.search_text(&namespace_query(namespace), MAX_MAPPERS) {
+                let mut paths: Vec<&str> = found.matches.iter().map(|m| m.location.path.as_str()).collect();
+                paths.dedup();
+                for path in &paths {
+                    proven(path, &mut hit, &mut self.parsed);
+                }
+            }
         }
         // A workspace group's modules are sibling roots: an XML mapper lives in
         // the module holding the resources (`quartz-web`), its callers in
         // another (`quartz`). `read_file` reaches any open project's file, so
         // when the file's own project has no XML for the namespace, look in the
         // other open projects — files first, then the search, as above.
-        if hit.is_none() && !self.sweep_cancelled() {
+        if hit.is_empty() && !self.sweep_cancelled() {
             hit = self.xml_in_other_projects(&root, namespace, project);
         }
         // The lookup resolved (or missed): drop the task — a later call
@@ -1272,7 +1897,9 @@ impl Navigator {
         if index.len() >= MAX_INDEXED {
             index.retain(|_, (at, _)| at.elapsed() < INDEX_TTL);
         }
-        index.insert(namespace.to_owned(), (Instant::now(), hit.as_ref().map(|(path, _)| path.clone())));
+        let paths: Option<Vec<String>> =
+            (!hit.is_empty()).then(|| hit.iter().map(|(path, _)| path.clone()).collect());
+        index.insert(namespace.to_owned(), (Instant::now(), paths));
         hit
     }
 
@@ -1298,7 +1925,7 @@ impl Navigator {
         root: &str,
         namespace: &str,
         project: &Project,
-    ) -> Option<(String, MapperXml)> {
+    ) -> Vec<(String, MapperXml)> {
         // The sweep runs under the task `xml_for_bounded` began for this
         // call's fresh lookup (a task begun here is just as good — either way
         // this call runs under the background budget).
@@ -1309,7 +1936,7 @@ impl Navigator {
             .filter(|r| r != root)
             .collect();
         if roots.is_empty() {
-            return None;
+            return Vec::new();
         }
         // Nearest first — a group's modules share the caller's path prefix
         // (`F:\git\vp\quartz` before `F:\git\vp\other`). A sweep lives within
@@ -1335,7 +1962,7 @@ impl Navigator {
             String::new()
         };
         let query = namespace_query(namespace);
-        let mut answer = None;
+        let mut answer: Vec<(String, MapperXml)> = Vec::new();
         let mut swept = 0u32;
         for other_root in &roots {
             if task.is_cancelled() {
@@ -1346,33 +1973,40 @@ impl Navigator {
             else {
                 continue;
             };
-            let mut hit = None;
+            let mut hits: Vec<(String, MapperXml)> = Vec::new();
             if !named.is_empty() {
-                for p in other.find_files(&named, 1).unwrap_or_default() {
+                for p in other.find_files(&named, MAX_MAPPERS).unwrap_or_default() {
                     // The caller's project reads the sibling module's file
                     // (a workspace group lets it), so the read goes through
                     // `project` and not `other`.
-                    if let Some(xml) = Self::read_cached(&mut self.parsed, project, &p) {
-                        hit = Some((p, xml));
-                        break;
+                    if let Some(xml) = Self::read_cached(&mut self.parsed, project, &p)
+                        && Self::declares(&xml, namespace)
+                    {
+                        hits.push((p, xml));
                     }
                 }
             }
-            if hit.is_none()
-                && let Ok(found) = other.search_text(&query, 1)
-                && let Some(m) = found.matches.first()
-                && let Some(xml) = Self::read_cached(&mut self.parsed, project, &m.location.path)
+            if hits.is_empty()
+                && let Ok(found) = other.search_text(&query, MAX_MAPPERS)
             {
-                hit = Some((m.location.path.clone(), xml));
+                let mut paths: Vec<String> = found.matches.iter().map(|m| m.location.path.clone()).collect();
+                paths.dedup();
+                for path in paths {
+                    if let Some(xml) = Self::read_cached(&mut self.parsed, project, &path)
+                        && Self::declares(&xml, namespace)
+                    {
+                        hits.push((path, xml));
+                    }
+                }
             }
             swept += 1;
             task.report(swept, Some(total), Some(other_root.as_str()));
-            if let Some((path, xml)) = hit {
-                answer = Some((path, xml));
+            if !hits.is_empty() {
+                answer.extend(hits);
                 break;
             }
         }
-        if answer.is_some() || swept >= total || task.is_cancelled() {
+        if !answer.is_empty() || swept >= total || task.is_cancelled() {
             // Sweep done (or the user stopped it): drop the task; the next
             // call's fresh lookup begins a new one.
             self.sweep = None;
@@ -1446,9 +2080,55 @@ impl Navigator {
         hit
     }
 
-    /// Where `resultMap="…"` / `<include refid="…">` points: a `<resultMap id>` /
-    /// `<sql id>` in this file, or in the mapper a `namespace.id` prefix names
-    /// (ids never hold dots, so the last segment is the id).
+    /// The mapper interface a *simple* type name declares: a service writes
+    /// `private UserMapper userMapper;` with the import elsewhere, so the
+    /// file holding the call cannot spell the interface's package. Found by
+    /// file name (`**/UserMapper.java`, one `find_files` call — a Kotlin
+    /// interface likewise at `**/UserMapper.kt`), proven by reading: the file
+    /// must declare an interface of exactly that simple name with methods,
+    /// whose FQN becomes the namespace. Ambiguous imports (two same-named
+    /// interfaces in different packages) resolve to the first file the
+    /// project returns — best effort, and wrong only where the code itself
+    /// does not compile.
+    fn interface_for_simple(&mut self, project: &Project, simple: &str) -> Option<(String, MapperInterface)> {
+        // A Java identifier only: anything else would be read as a glob.
+        if simple.is_empty() || !simple.chars().all(ident) {
+            return None;
+        }
+        // Proven by reading: an interface of exactly this simple name, with
+        // methods (a non-mapper `class UserMapper` or a method-less one is
+        // not what a call site means).
+        let proven = |name: &Option<String>, has_methods: bool| {
+            name.as_deref().and_then(|ns| ns.rsplit('.').next()).is_some_and(|tail| tail == simple) && has_methods
+        };
+        let paths = project.find_files(&format!("**/{simple}.java"), MAX_MAPPERS).unwrap_or_default();
+        for path in &paths {
+            let Ok(text) = project.read_file(path) else { continue };
+            let mapper = parse_java(&text);
+            if !proven(&mapper.name, !mapper.methods.is_empty()) {
+                continue;
+            }
+            return Some((path.clone(), mapper));
+        }
+        // A Kotlin interface may sit in a file named like it, as the XML
+        // side finds one (`interface_for`'s file-name fallback).
+        let paths = project.find_files(&format!("**/{simple}.kt"), MAX_MAPPERS).unwrap_or_default();
+        for path in &paths {
+            let Ok(text) = project.read_file(path) else { continue };
+            for mapper in kotlin::parse(&text) {
+                if proven(&mapper.name, !mapper.methods.is_empty()) {
+                    return Some((path.clone(), mapper));
+                }
+            }
+        }
+        None
+    }
+
+    /// Where `resultMap="…"` / `<include refid="…">` / `<association
+    /// select="…">` points: a `<resultMap id>`, `<sql id>` or statement id in
+    /// one of this namespace's files, or in the mapper a `namespace.id` prefix
+    /// names (ids never hold dots, so the last segment is the id). A namespace
+    /// split over several files is searched whole, whichever file holds the id.
     fn anchor_target(
         &mut self,
         project: &Project,
@@ -1456,11 +2136,15 @@ impl Navigator {
         xml: &MapperXml,
         here_ns: &str,
         name: &str,
-        sql: bool,
+        family: Family,
     ) -> Option<Location> {
         let (ns, id) = name.rsplit_once('.').map_or((here_ns, name), |(ns, id)| (ns, id));
         let pick = |xml: &MapperXml, path: String| {
-            let ids = if sql { &xml.sql_fragments } else { &xml.result_maps };
+            let ids = match family {
+                Family::ResultMap => &xml.result_maps,
+                Family::Sql => &xml.sql_fragments,
+                Family::Statement => &xml.statements,
+            };
             ids.iter().find(|n| n.name == id).map(|n| Location { path, range: n.range })
         };
         if ns == here_ns {
@@ -1474,8 +2158,80 @@ impl Navigator {
             }
             self.other_mappers.insert(ns.to_owned());
         }
-        let (path, other) = self.xml_for(project, ns)?;
-        pick(&other, path)
+        self.xml_for(project, ns).into_iter().find_map(|(path, other)| pick(&other, path))
+    }
+
+    /// The class (or interface, enum, record) `resultType="…"` / `type="…"` /
+    /// `ofType="…" / `javaType="…"` names: its declaration in the project. A
+    /// fully qualified name is found at `**/com/acme/User.java`; a bare name
+    /// (a `typeAlias` or an unqualified class in the same package) is searched
+    /// as `**/User.java` and proven by reading the file (several unrelated
+    /// packages may hold a `User`). The `types` cache bounds a file naming
+    /// many types: [`MAX_TYPES`] fresh lookups per editor call, the rest miss
+    /// (each lookup is a project search).
+    fn type_for(&mut self, project: &Project, name: &str) -> Option<(String, Range)> {
+        // A Java name only: anything else would be read as a glob.
+        let name = name.trim();
+        if name.is_empty() || !name.chars().all(|c| ident(c) || c == '.') {
+            return None;
+        }
+        // A JDK/runtime class (`java.util.HashMap`) has no project source:
+        // skip before the dotted glob, and before the miss would spend the
+        // bare-name budget a following project class still needs.
+        if name.contains('.') && JDK_PACKAGES.iter().any(|p| name.starts_with(p)) {
+            return None;
+        }
+        let simple = name.rsplit('.').next().unwrap_or(name);
+        let verify = |text: &str, path: &str| -> Option<(String, Range)> {
+            let decl = type_declaration(text, simple)?;
+            Some((path.to_owned(), decl))
+        };
+        let mut paths = Vec::new();
+        if name.chars().all(|c| ident(c) || c == '.') && name.contains('.') {
+            let rel = format!("**/{}.java", name.replace('.', "/"));
+            paths.extend(project.find_files(&rel, 1).unwrap_or_default());
+        }
+        if paths.is_empty() {
+            // A bare name, or an FQN whose file is not where the package says:
+            // search the project for files named like the class.
+            if self.types.len() >= MAX_TYPES {
+                return None;
+            }
+            self.types.insert(name.to_owned());
+            paths.extend(project.find_files(&format!("**/{simple}.java"), MAX_MAPPERS).unwrap_or_default());
+        }
+        // Read each candidate until one really declares the type (a bare name
+        // may match several unrelated classes; the first to declare it wins).
+        for path in paths {
+            if let Ok(text) = project.read_file(&path)
+                && let Some(decl) = verify(&text, &path)
+            {
+                return Some(decl);
+            }
+        }
+        None
+    }
+
+    /// Where the property `name` of the Java type `owner` is declared: its
+    /// field or getter in the type's file (see [`type_for`] for how the file
+    /// is found). The members of one class are read once per editor call
+    /// (`members`), so a resultMap with a dozen properties reads its class
+    /// once.
+    fn member_for(&mut self, project: &Project, owner: &str, name: &str) -> Option<Location> {
+        let (path, members) = if let Some((path, members)) = self.members.get(owner) {
+            (path.clone(), members.clone())
+        } else {
+            if self.members.len() >= MAX_TYPES {
+                return None;
+            }
+            let (path, _) = self.type_for(project, owner)?;
+            let text = project.read_file(&path).ok()?;
+            let members = class_members(&text, owner.rsplit('.').next().unwrap_or(owner));
+            self.members.insert(owner.to_owned(), (path.clone(), members.clone()));
+            (path, members)
+        };
+        let hit = members.iter().find(|m| m.name == name)?;
+        Some(Location { path, range: hit.range })
     }
 
     /// Inside `@ResultMap("…")`: the known result-map ids — `@Results(id =
@@ -1507,9 +2263,10 @@ impl Navigator {
         let mut ids: Vec<String> = java.result_ids.iter().map(|(_, d)| d.name.clone()).collect();
         if let Some(project) = project_of(&doc.path)
             && let Some(name) = &java.name
-            && let Some((_, xml)) = self.xml_for(&project, name)
         {
-            ids.extend(xml.result_maps.iter().map(|m| m.name.clone()));
+            for (_, xml) in self.xml_for(&project, name) {
+                ids.extend(xml.result_maps.iter().map(|m| m.name.clone()));
+            }
         }
         ids.sort();
         ids.dedup();
@@ -1529,6 +2286,7 @@ impl Navigator {
         let Some(project) = project_of(&doc.path) else { return Vec::new() };
         // A new editor call: the bounded fresh lookups may be spent again.
         self.call_lookups = 0;
+        self.call_site_lookups = 0;
         if doc.language == "xml" {
             let xml = parse_xml(&doc.text);
             let Some(ns) = xml.namespace.clone() else { return Vec::new() };
@@ -1552,13 +2310,54 @@ impl Navigator {
             // resultMap / sql references resolve even when the interface is missing.
             self.other_mappers.clear();
             for r in xml.result_map_refs.iter().chain(xml.extends_refs.iter()) {
-                if let Some(target) = self.anchor_target(&project, doc, &xml, &ns.name, &r.name, false) {
+                if let Some(target) = self.anchor_target(&project, doc, &xml, &ns.name, &r.name, Family::ResultMap) {
                     out.push((r.clone(), target, format!("resultMap {}", r.name)));
                 }
             }
             for r in &xml.include_refs {
-                if let Some(target) = self.anchor_target(&project, doc, &xml, &ns.name, &r.name, true) {
+                if let Some(target) = self.anchor_target(&project, doc, &xml, &ns.name, &r.name, Family::Sql) {
                     out.push((r.clone(), target, format!("sql {}", r.name)));
+                }
+            }
+            // `resultType=` / `type=` / `ofType=` / `javaType=` → the Java
+            // class. Each fresh lookup is a project search (see `type_for`),
+            // so a mapper naming many unknown types resolves the first few.
+            self.types.clear();
+            self.members.clear();
+            for t in &xml.type_refs {
+                if let Some((path, decl)) = self.type_for(&project, &t.name) {
+                    let simple = t.name.rsplit('.').next().unwrap_or(&t.name).to_owned();
+                    out.push((t.clone(), Location { path, range: decl }, format!("class {simple}")));
+                }
+            }
+            // `property="…"` → the field or getter of the owning type: the
+            // enclosing `<resultMap type>` / statement `parameterType` /
+            // `<association ofType>` class (the same `types` budget bounds
+            // the member reads; a class file is read once for all its
+            // properties through `member_cache`).
+            for (p, owner) in xml.properties.iter().zip(&xml.property_owners) {
+                let Some(owner) = owner else { continue };
+                let Some(target) = self.member_for(&project, owner, &p.name) else { continue };
+                out.push((p.clone(), target, format!("{owner}.{}", p.name)));
+            }
+            // OGNL (`<if test="name != null">`, `<foreach collection="ids">`,
+            // `<bind value="…">`): the expression's first identifier names a
+            // property of the statement's parameter type (or the enclosing
+            // resultMap's). The link sits on the identifier itself, not the
+            // whole expression.
+            for (e, owner) in xml.ognl_refs.iter().zip(&xml.ognl_owners) {
+                let Some(owner) = owner else { continue };
+                let Some((at, seg)) = ognl_root(&e.name) else { continue };
+                let Some(target) = self.member_for(&project, owner, &seg) else { continue };
+                let start = Position::new(e.range.start.line, e.range.start.character + at as u32);
+                let root = Named { name: seg.clone(), range: Range::new(start, Position::new(start.line, start.character + seg.chars().count() as u32)) };
+                out.push((root, target, format!("{owner}.{seg}")));
+            }
+            // Nested statement calls (`<association select="ns.other">`) → the
+            // other statement's `id`.
+            for s in &xml.select_refs {
+                if let Some(target) = self.anchor_target(&project, doc, &xml, &ns.name, &s.name, Family::Statement) {
+                    out.push((s.clone(), target, format!("select {}", s.name)));
                 }
             }
             // Gutter arrows read top-down: the namespace marker precedes the statements'.
@@ -1570,12 +2369,99 @@ impl Navigator {
                 "java" => vec![parse_java(&doc.text)],
                 _ => Vec::new(),
             };
-            interfaces.into_iter().flat_map(|mapper| self.interface_links(doc, &project, mapper)).collect()
+            let mut out: Vec<_> = interfaces.into_iter().flat_map(|mapper| self.interface_links(doc, &project, mapper)).collect();
+            // Typed calls (`userMapper.findById(id)`) in an ordinary class:
+            // the method name jumps straight to the XML statement. A mapper
+            // interface's own file has no declarations and matches nothing.
+            out.extend(self.call_site_links(doc, &project));
+            out
         }
+    }
+
+    /// The typed call sites of an ordinary class, resolved: the receiver's
+    /// declared type in the same file (`UserMapper userMapper;` — a field, a
+    /// parameter or a local) names the mapper interface, the interface's
+    /// namespace resolves through `xml_for` (all of its files), and the
+    /// method's statement is the first id matching in them. The link sits on
+    /// the called method's name, so Ctrl+click jumps straight to the XML — no
+    /// detour through Mapper.java.
+    ///
+    /// The per-call state is bounded like `call_links`'s: the types resolved
+    /// from scratch spend [`MAX_CALL_SITES`] (each reads the interface file),
+    /// and each namespace's XMLs resolve once per call into `resolved`. A type
+    /// that names no interface with methods (or no statement for the method)
+    /// links nothing — inference is best effort, never wrong.
+    fn call_site_links(&mut self, doc: &Document, project: &Project) -> Vec<(Named, Location, String)> {
+        if self.call_site_lookups >= MAX_CALL_SITES {
+            return Vec::new();
+        }
+        let decls = match doc.language.as_str() {
+            "java" => java_declarations(&doc.text),
+            "kotlin" => kotlin_declarations(&doc.text),
+            _ => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        let mut resolved: BTreeMap<String, Vec<(String, MapperXml)>> = BTreeMap::new();
+        for site in parse_call_sites(&doc.text) {
+            // The receiver's last segment is the declared name (`this.` and
+            // longer chains reduce; a plain name is itself).
+            let Some(declared) = site.receiver.rsplit('.').next() else { continue };
+            let Some(type_name) = decls.iter().find(|d| d.name == declared).map(|d| d.type_name.as_str()) else {
+                continue;
+            };
+            let xmls = match resolved.get(type_name) {
+                Some(xmls) => xmls.clone(),
+                None => {
+                    // The type must be a mapper interface in this project —
+                    // found like the XML side finds one (by package path,
+                    // Kotlin fallbacks), its namespace being the interface's
+                    // name. A declared type is usually the simple name (the
+                    // import is elsewhere), so a dotted candidate is proven by
+                    // its simple part and a simple one accepted as the FQN's
+                    // tail — `UserMapper` matches `com.acme.UserMapper`, never
+                    // `com.acme.other.UserMapper` of the same read (the first
+                    // whose simple name equals the declaration wins). Fresh
+                    // lookups spend the per-call budget.
+                    if self.call_site_lookups >= MAX_CALL_SITES {
+                        break;
+                    }
+                    self.call_site_lookups += 1;
+                    // A simple type (the common shape — the import is
+                    // elsewhere) resolves by file name only: `interface_for`'s
+                    // Kotlin fallbacks end in a project search that a simple
+                    // name can never satisfy (its files parse to the FQN), so
+                    // it is tried first for a dotted name only.
+                    let mapper = if type_name.contains('.') {
+                        self.interface_for(project, type_name).or_else(|| self.interface_for_simple(project, type_name.rsplit('.').next().unwrap_or(type_name)))
+                    } else {
+                        self.interface_for_simple(project, type_name)
+                    };
+                    let Some((_, mapper)) = mapper else { continue };
+                    let Some(ns) = mapper.name.clone() else { continue };
+                    if mapper.methods.is_empty() {
+                        continue;
+                    }
+                    let xmls = self.xml_for_bounded(project, &ns, true);
+                    resolved.insert(type_name.to_owned(), xmls.clone());
+                    xmls
+                }
+            };
+            let hit = xmls.iter().find_map(|(path, xml)| {
+                xml.statements.iter().find(|st| st.name == site.name).map(|st| (path, st))
+            });
+            let Some((path, target)) = hit else { continue };
+            let file = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
+            out.push((Named { name: site.name, range: site.range }, Location { path: path.clone(), range: target.range }, format!("{file}: {}", target.name)));
+        }
+        out
     }
 
     /// The interface links of one parsed mapper interface: its methods to the
     /// XML statements, `@ResultMap` to the `@Results`/`<resultMap>` it names.
+    /// A namespace may be split over several XMLs (`mapper/` + the
+    /// generator-era hand-written `mapper/extend/`), so the method's statement
+    /// is looked up in all of them — each method's arrow points at the file
+    /// that really defines it.
     fn interface_links(
         &mut self,
         doc: &Document,
@@ -1587,7 +2473,7 @@ impl Navigator {
         // `@ResultMap("…")`: the `@Results(id = "…")` in this file when
         // present, else the XML mapper's `<resultMap>`. Needs no XML for
         // pure-annotation mappers.
-        let xml = self.xml_for(project, name);
+        let xmls = self.xml_for(project, name);
         let mut out: Vec<(Named, Location, String)> = Vec::new();
         for r in &mapper.result_refs {
             if let Some((method, def)) = mapper.result_ids.iter().find(|(_, d)| d.name == r.name.name) {
@@ -1597,9 +2483,9 @@ impl Navigator {
                     Location { path: doc.path.clone(), range: def.range },
                     format!("{simple}.{}(): {}", m.name, def.name),
                 ));
-            } else if let Some((path, xml)) = &xml
-                && let Some(def) = xml.result_maps.iter().find(|m| m.name == r.name.name)
-            {
+            } else if let Some((path, def)) = xmls.iter().find_map(|(path, xml)| {
+                xml.result_maps.iter().find(|m| m.name == r.name.name).map(|def| (path, def))
+            }) {
                 let file = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
                 out.push((
                     r.name.clone(),
@@ -1608,12 +2494,16 @@ impl Navigator {
                 ));
             }
         }
-        if let Some((path, xml)) = xml {
-            let file = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
-            out.extend(mapper.methods.into_iter().filter_map(|(m, _)| {
-                let s = xml.statements.iter().find(|s| s.name == m.name)?;
-                Some((m, Location { path: path.clone(), range: s.range }, format!("{file}: {}", s.name)))
-            }));
+        for (m, _) in mapper.methods {
+            // The statement may live in any of the namespace's files: the
+            // first that defines it wins (ids are unique in a namespace).
+            let hit = xmls.iter().find_map(|(path, xml)| {
+                xml.statements.iter().find(|s| s.name == m.name).map(|s| (path, xml, s))
+            });
+            if let Some((path, _, s)) = hit {
+                let file = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
+                out.push((m, Location { path: path.clone(), range: s.range }, format!("{file}: {}", s.name)));
+            }
         }
         out
     }
@@ -1656,8 +2546,9 @@ impl Navigator {
     /// statement's `id`: the `namespace.id` value splits on the last dot (a
     /// namespace may hold dots, an id never does), the namespace resolves through
     /// `xml_for` — a simple name like `userMapper` falls back to the tail match
-    /// `xml_for` already does — and the id is looked up in that XML. Calls whose
-    /// namespace or id is missing resolve to nothing.
+    /// `xml_for` already does — and the id is looked up in the namespace's
+    /// XMLs, which may be several (the id lives in whichever declares it).
+    /// Calls whose namespace or id is missing resolve to nothing.
     fn call_links(&mut self, doc: &Document) -> Vec<(Named, Location, String)> {
         let Some(project) = project_of(&doc.path) else { return Vec::new() };
         // A new editor call: the bounded fresh lookups may be spent again.
@@ -1671,7 +2562,7 @@ impl Navigator {
         // a class calling one mapper dozens of times would otherwise resolve
         // (read and parse) that mapper dozens of times, outlasting the
         // editor call's deadline and making the IDE drop every marker.
-        let mut resolved: BTreeMap<String, Option<(String, MapperXml)>> = BTreeMap::new();
+        let mut resolved: BTreeMap<String, Vec<(String, MapperXml)>> = BTreeMap::new();
         for call in parse_calls(&doc.text, &methods, &classes) {
             let (value, s, e) = call.statement;
             let Some((ns, id)) = value.rsplit_once('.') else { continue };
@@ -1683,11 +2574,13 @@ impl Navigator {
                     entry
                 }
             };
-            let Some((path, xml)) = entry else { continue };
-            let Some(target) = xml.statements.iter().find(|st| st.name == id) else { continue };
+            let hit = entry.iter().find_map(|(path, xml)| {
+                xml.statements.iter().find(|st| st.name == id).map(|st| (path, st))
+            });
+            let Some((path, target)) = hit else { continue };
             let name = Named { name: id.to_owned(), range: Range::new(position(&doc.text, s), position(&doc.text, e)) };
-            let file = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
-            out.push((name, Location { path, range: target.range }, format!("{file}: {}", target.name)));
+            let file = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
+            out.push((name, Location { path: path.clone(), range: target.range }, format!("{file}: {}", target.name)));
         }
         out
     }
@@ -1997,21 +2890,28 @@ impl SearchProvider for Navigator {
             }
             // Namespaces of other open projects (workspace siblings) answered
             // by the persisted index: their files are outside this root's walk.
+            // A namespace may map several files (mapper/ + extend/); each is
+            // walked, the namespace only once.
             let root = project.root().unwrap_or_default();
-            let indexed: Vec<(String, String)> = self
+            let indexed: Vec<(String, Vec<String>)> = self
                 .xml_index
                 .get(&root)
                 .into_iter()
                 .flat_map(|e| e.iter())
-                .filter(|(ns, (_, path))| !seen.contains(*ns) && path.as_deref().is_some_and(|p| !is_under(p, &root)))
-                .map(|(ns, (_, path))| (ns.clone(), path.clone().unwrap_or_default()))
+                .filter(|(ns, (_, paths))| {
+                    !seen.contains(*ns) && paths.as_ref().is_some_and(|p| p.iter().any(|p| !is_under(p, &root)))
+                })
+                .map(|(ns, (_, paths))| (ns.clone(), paths.clone().unwrap_or_default()))
                 .collect();
-            for (ns, path) in indexed {
-                if items.len() >= limit {
-                    break;
+            for (ns, paths) in indexed {
+                for path in paths {
+                    if items.len() >= limit {
+                        break;
+                    }
+                    let Some(xml) = Self::read_cached(&mut self.parsed, &project, &path) else { continue };
+                    self.push_statements(&ns, &path, &xml, &lower, &mut items, limit);
                 }
-                let Some(xml) = Self::read_cached(&mut self.parsed, &project, &path) else { continue };
-                self.push_statements(&ns, &path, &xml, &lower, &mut items, limit);
+                seen.insert(ns);
             }
         }
         let has_more = items.len() >= limit;
@@ -2022,7 +2922,9 @@ impl SearchProvider for Navigator {
 
 impl Navigator {
     /// Every statement of the namespace `ns`, in file order, appended to
-    /// `items` (up to `limit`); whether the namespace resolved at all.
+    /// `items` (up to `limit`); whether the namespace resolved at all. A
+    /// namespace's several files (`mapper/` + `mapper/extend/`) are all
+    /// listed, each file's statements in order.
     fn list_statements(
         &mut self,
         ns: &str,
@@ -2030,25 +2932,30 @@ impl Navigator {
         items: &mut Vec<SearchItem>,
         limit: usize,
     ) -> bool {
-        let Some((path, xml)) = self.mapper_xmls(project, ns).into_iter().next() else { return false };
-        for s in xml.statements.iter().filter(|s| !s.name.is_empty()) {
-            if items.len() >= limit {
-                break;
+        let xmls = self.mapper_xmls(project, ns);
+        if xmls.is_empty() {
+            return false;
+        }
+        for (path, xml) in xmls {
+            for s in xml.statements.iter().filter(|s| !s.name.is_empty()) {
+                if items.len() >= limit {
+                    return true;
+                }
+                items.push(SearchItem {
+                    id: format!("{ns}.{}", s.name),
+                    title: s.name.clone(),
+                    description: Some(ns.to_string()),
+                    target: SearchTarget::Location(Location { path: path.clone(), range: s.range }),
+                });
             }
-            items.push(SearchItem {
-                id: format!("{ns}.{}", s.name),
-                title: s.name.clone(),
-                description: Some(ns.to_string()),
-                target: SearchTarget::Location(Location { path: path.clone(), range: s.range }),
-            });
         }
         true
     }
 
-    /// The parsed mapper XML declaring `namespace`: exactly the one file the
-    /// index (or a fresh lookup, cached by `xml_for`) maps it to.
+    /// The parsed mapper XMLs declaring `namespace`: all the files the index
+    /// (or a fresh lookup, cached by `xml_for`) maps it to.
     fn mapper_xmls(&mut self, project: &Project, namespace: &str) -> Vec<(String, MapperXml)> {
-        self.xml_for(project, namespace).into_iter().map(|(path, xml)| (path, xml)).collect()
+        self.xml_for(project, namespace)
     }
 
     /// The statements of one mapper XML whose id starts with `lower` (the
@@ -2103,12 +3010,23 @@ impl Navigator {
 //   `resultMap=`/`extends`/`@ResultMap` references spell the file's own
 //   namespace for a bare id, so same-file and cross-file refs resolve alike;
 // - `sql:{namespace}.{id}` — a `<sql>` fragment, referenced by
-//   `<include refid>` the same way.
+//   `<include refid>` the same way;
+// - `type:{name}` — a Java/Kotlin class declaration, referenced by XML
+//   `resultType=`/`parameterType=`/`type=`/`ofType=`/`javaType=`. Each class
+//   is defined under both its FQN and its simple name, so a dotted value
+//   resolves exactly and a bare one (an alias or an unqualified class) to
+//   every same-named class.
 //
 // Statement calls in ordinary classes (`getSqlSession().selectList("ns.id")`)
 // publish the call string's range as a reference and marker of the statement's
 // key, so a class full of calls gets its arrows from the graph too — the
 // provider path (`call_links`) stays as the fallback while the index builds.
+//
+// Typed calls (`userMapper.findById(id)`) publish `tstmt:{Simple}.{id}` —
+// see [`TYPED_STMT_PREFIX`]. The XML side defines the same key next to the
+// full `stmt:` one (a service file cannot know the interface's package; the
+// simple name is what both sides agree on), so the method name's arrow comes
+// from the graph as well; `call_site_links` stays as the fallback.
 register_plugin!(Navigator, providers, indexing, search);
 
 /// A key family may name a namespace or id of any length, but the host drops
@@ -2140,7 +3058,8 @@ impl DocumentIndexer for Navigator {
 impl Navigator {
     /// The graph edges of a mapper XML: its namespace references the
     /// interface, every statement / resultMap / sql id is a definition, and
-    /// `resultMap=`, `extends` and `<include refid>` name their targets.
+    /// `resultMap=`, `extends`, `<include refid>`, the Java type attributes
+    /// and nested `select=` name their targets.
     fn index_xml(&mut self, doc: &IndexedDocument, out: &mut Edges) {
         let xml = parse_xml(&doc.text);
         let Some(ns) = xml.namespace.clone() else { return };
@@ -2164,6 +3083,18 @@ impl Navigator {
                 let a = IndexAnchor { key: key.clone(), range: s.range };
                 out.definitions.push(a.clone());
                 out.markers.push(a);
+            }
+            // The typed-call key: the statement's id under the namespace's
+            // simple name too, for the `userMapper.findById(id)` call sites a
+            // service file publishes (it names the interface by its simple
+            // type, so it cannot spell the full key). An empty id defines
+            // nothing extra.
+            if !s.name.is_empty() {
+                let simple = ns.name.rsplit('.').next().unwrap_or(&ns.name);
+                let key = format!("{TYPED_STMT_PREFIX}{}.{}#", simple, s.name);
+                if fits(&key) && in_doc(s.range) {
+                    out.definitions.push(IndexAnchor { key, range: s.range });
+                }
             }
         }
         for r in &xml.result_maps {
@@ -2199,13 +3130,53 @@ impl Navigator {
         for r in &xml.include_refs {
             reference(&r.name, r.range, "sql", &ns.name);
         }
+        // Nested statement calls: `select="…"` names another statement, a
+        // dotted value `other.ns.other`, a bare one this namespace's.
+        for s in &xml.select_refs {
+            reference(&s.name, s.range, "stmt", &ns.name);
+        }
+        // `resultType=` / `type=` / `ofType=` / `javaType=` name Java classes:
+        // a dotted value is the FQN (`type:com.acme.User#`), a bare one the
+        // simple name (`type:User#`). The class side defines both spellings,
+        // so either resolves — a bare name shared by several classes resolves
+        // to all of them, like MyBatis's own alias handling.
+        for t in &xml.type_refs {
+            let key = format!("type:{}#", t.name);
+            if fits(&key) && in_doc(t.range) {
+                out.references.push(IndexAnchor { key, range: t.range });
+            }
+        }
+        // `property="…"` names a field/getter of the enclosing tag's type: the
+        // property key spells the owner as the XML did (an FQN key exactly,
+        // a bare one every same-named class — the `type:` spelling above).
+        for (p, owner) in xml.properties.iter().zip(&xml.property_owners) {
+            let Some(owner) = owner else { continue };
+            let key = format!("prop:{owner}.{}#", p.name);
+            if fits(&key) && in_doc(p.range) {
+                out.references.push(IndexAnchor { key, range: p.range });
+            }
+        }
+        // OGNL expressions: the first identifier references the parameter
+        // type's property, the anchor on the identifier itself (`user.age`
+        // links the `user`, not the whole `test` value).
+        for (e, owner) in xml.ognl_refs.iter().zip(&xml.ognl_owners) {
+            let Some(owner) = owner else { continue };
+            let Some((at, seg)) = ognl_root(&e.name) else { continue };
+            let col = e.range.start.character + at as u32;
+            let range = Range::new(Position::new(e.range.start.line, col), Position::new(e.range.start.line, col + seg.chars().count() as u32));
+            let key = format!("prop:{owner}.{seg}#");
+            if fits(&key) && in_doc(range) {
+                out.references.push(IndexAnchor { key, range });
+            }
+        }
     }
 
     /// The graph edges of a Java file: a mapper interface's methods define the
     /// statement keys the XML side also defines (either side may be indexed
     /// first), `@Results` ids define result-map keys, `@ResultMap` references
-    /// them, and statement calls in ordinary classes reference (and mark) the
-    /// statement their string names.
+    /// them, every class of the file defines its `type:` key (so XML
+    /// `resultType=`/`type=` references resolve), and statement calls in
+    /// ordinary classes reference (and mark) the statement their string names.
     fn index_java(&mut self, doc: &IndexedDocument, out: &mut Edges) {
         // Statement calls by name in ordinary classes. The configured call
         // methods and receiver classes apply as on the interactive path; the
@@ -2215,11 +3186,48 @@ impl Navigator {
         if !doc.text.contains("interface ") && doc.text.contains('"') {
             self.index_call_strings(doc, out);
         }
-        let java = parse_java(&doc.text);
-        let Some(name) = java.name.clone() else { return };
+        // Typed calls (`userMapper.findById(id)`) in ordinary classes: each
+        // publishes the statement's `tstmt:{Simple}.{id}` key (the interface's
+        // simple name — the file cannot spell the full one; the XML side
+        // defines it too). `parse_call_sites` skips the string-call methods,
+        // so the two features never claim the same site.
+        if !doc.text.contains("interface ") && doc.text.contains('(') {
+            self.index_call_sites(doc, out);
+        }
+        // Every class/interface/enum/record of the file defines its `type:` key
+        // under its package (`resultType="com.acme.User"` in any mapper XML
+        // resolves here). Cheap: one scan, no file I/O.
+        let package = doc
+            .text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("package ").map(|p| p.trim_end_matches(';').trim().to_owned()));
         let lines = doc.text.lines().count() as u32;
         let in_doc = |range: Range| range.end.line < lines;
         let fits = |key: &str| key.len() <= MAX_KEY;
+        for decl in type_declarations(&doc.text) {
+            let Some(package) = &package else { continue };
+            // Both spellings the XML side may use: the FQN resolves a dotted
+            // `resultType`, the simple name a bare one (an alias or an
+            // unqualified class of any package — every same-named class
+            // defines the key, so the reference resolves to each).
+            let fqn = format!("{package}.{}", decl.name);
+            for key in [format!("type:{fqn}#"), format!("type:{}#", decl.name)] {
+                if fits(&key) && in_doc(decl.range) {
+                    out.definitions.push(IndexAnchor { key, range: decl.range });
+                }
+            }
+            // The class's fields and getters define their property keys, so a
+            // `property="…"` in a resultMap of this class resolves (the
+            // getter's key names its property: `getName` → `name`).
+            for member in class_members(&doc.text, &decl.name) {
+                let key = format!("prop:{fqn}.{}#", member.name);
+                if fits(&key) && in_doc(member.range) {
+                    out.definitions.push(IndexAnchor { key, range: member.range });
+                }
+            }
+        }
+        let java = parse_java(&doc.text);
+        let Some(name) = java.name.clone() else { return };
         // The interface declaration: a definition of the namespace key (the
         // XML's `<mapper namespace>` defines it too) and a marker whose arrow
         // opens the XML — the other definition of the key.
@@ -2267,17 +3275,40 @@ impl Navigator {
     /// The graph edges of a Kotlin file: a mapper interface's declaration and
     /// methods define the namespace and statement keys the XML side also
     /// defines (as `index_java` does; Kotlin annotation SQL / `@Results` are
-    /// not parsed), and statement calls in ordinary classes reference the
-    /// statement their string names.
+    /// not parsed), the file's classes define their `type:` keys (so XML
+    /// `resultType=`/`type=` references resolve), and statement calls in
+    /// ordinary classes reference the statement their string names.
     fn index_kotlin(&mut self, doc: &IndexedDocument, out: &mut Edges) {
         if !doc.text.contains("interface ") && doc.text.contains('"') {
             self.index_call_strings(doc, out);
         }
+        // Typed calls, as on the Java side (Kotlin's declarations scan
+        // differently — `name: Type` — but the call sites are the same shape).
+        if !doc.text.contains("interface ") && doc.text.contains('(') {
+            self.index_call_sites(doc, out);
+        }
+        let package = doc
+            .text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("package ").map(|p| p.trim_end_matches(';').trim().to_owned()));
+        let lines = doc.text.lines().count() as u32;
+        let in_doc = |range: Range| range.end.line < lines;
+        let fits = |key: &str| key.len() <= MAX_KEY;
+        for decl in type_declarations(&doc.text) {
+            let Some(package) = &package else { continue };
+            // Both spellings the XML side may use: the FQN resolves a dotted
+            // `resultType`, the simple name a bare one (an alias or an
+            // unqualified class of any package — every same-named class
+            // defines the key, so the reference resolves to each).
+            let fqn = format!("{package}.{}", decl.name);
+            for key in [format!("type:{fqn}#"), format!("type:{}#", decl.name)] {
+                if fits(&key) && in_doc(decl.range) {
+                    out.definitions.push(IndexAnchor { key, range: decl.range });
+                }
+            }
+        }
         for kotlin in kotlin::parse(&doc.text) {
             let Some(name) = kotlin.name.clone() else { continue };
-            let lines = doc.text.lines().count() as u32;
-            let in_doc = |range: Range| range.end.line < lines;
-            let fits = |key: &str| key.len() <= MAX_KEY;
             let ns_key = format!("ns:{name}#");
             if let Some(decl) = &kotlin.decl
                 && fits(&ns_key)
@@ -2313,6 +3344,38 @@ impl Navigator {
             if key.len() <= MAX_KEY && range.end.line < lines {
                 out.references.push(IndexAnchor { key: key.clone(), range });
                 out.markers.push(IndexAnchor { key, range });
+            }
+        }
+    }
+
+    /// The typed call sites of an ordinary class (shared by the Java and
+    /// Kotlin indexers): each `receiver.method(` whose receiver names a
+    /// `UserMapper mapper`-shaped declaration in the same file references the
+    /// statement's `tstmt:{Simple}.{id}` key and marks it. The declaration's
+    /// type may be dotted (`com.acme.UserMapper`) — its simple name is what
+    /// the XML side defined the key under, so the last segment is used; a
+    /// `name: Type` Kotlin declaration scans the same from the other side.
+    /// No file I/O: like every index answer, the resolution (does the
+    /// interface exist, does the statement) is the graph's job.
+    fn index_call_sites(&mut self, doc: &IndexedDocument, out: &mut Edges) {
+        let lines = doc.text.lines().count() as u32;
+        let decls = match doc.path.rsplit(['/', '\\']).next().unwrap_or(&doc.path).rsplit('.').next() {
+            Some("kt") => kotlin_declarations(&doc.text),
+            _ => java_declarations(&doc.text),
+        };
+        if decls.is_empty() {
+            return;
+        }
+        for site in parse_call_sites(&doc.text) {
+            let Some(declared) = site.receiver.rsplit('.').next() else { continue };
+            let Some(type_name) = decls.iter().find(|d| d.name == declared).map(|d| d.type_name.as_str()) else {
+                continue;
+            };
+            let simple = type_name.rsplit('.').next().unwrap_or(type_name);
+            let key = format!("{TYPED_STMT_PREFIX}{}.{}#", simple, site.name);
+            if key.len() <= MAX_KEY && site.range.end.line < lines {
+                out.references.push(IndexAnchor { key: key.clone(), range: site.range });
+                out.markers.push(IndexAnchor { key, range: site.range });
             }
         }
     }
@@ -2402,8 +3465,7 @@ mod tests {
     /// the XML sees the Kotlin parameters.
     #[test]
     fn navigates_between_kotlin_and_xml() {
-        let host = kotlin_setup();
-        let kotlin = doc("/project/src/main/kotlin/UserMapper.kt", "kotlin", KOTLIN);
+        let _host = kotlin_setup();        let kotlin = doc("/project/src/main/kotlin/UserMapper.kt", "kotlin", KOTLIN);
         let xml = doc("/project/src/main/resources/mapper/UserMapper.xml", "xml", XML);
         let mut n = Navigator::default();
         let marker_lines = |markers: Vec<LineMarker>| markers.iter().map(|m| m.line).collect::<Vec<_>>();
@@ -2492,7 +3554,7 @@ mod tests {
         let mut n = Navigator::default();
         let edges = n.index(&indexed("src/main/kotlin/UserMapper.kt", KOTLIN));
         let (defs, refs, markers) = keys(&edges);
-        assert_eq!(defs, ["ns:com.acme.UserMapper#", "stmt:com.acme.UserMapper.findById#", "stmt:com.acme.UserMapper.insert#", "stmt:com.acme.UserMapper.search#"]);
+        assert_eq!(defs, ["ns:com.acme.UserMapper#", "stmt:com.acme.UserMapper.findById#", "stmt:com.acme.UserMapper.insert#", "stmt:com.acme.UserMapper.search#", "type:Other#", "type:UserMapper#", "type:com.acme.Other#", "type:com.acme.UserMapper#"]);
         assert!(refs.is_empty());
         assert_eq!(markers, ["ns:com.acme.UserMapper#", "stmt:com.acme.UserMapper.findById#", "stmt:com.acme.UserMapper.insert#", "stmt:com.acme.UserMapper.search#"]);
         // Statement calls by name in a Kotlin class index like the Java side's.
@@ -2549,9 +3611,11 @@ mod tests {
                 "stmt:com.acme.UserMapper.#",   // the empty id: still published
                 "stmt:com.acme.UserMapper.findById#",
                 "stmt:com.acme.UserMapper.insert#",
+                "tstmt:UserMapper.findById#",   // the typed-call alias (simple name)
+                "tstmt:UserMapper.insert#",
             ]
         );
-        assert_eq!(refs, Vec::<String>::new(), "the namespace key is defined on both sides, never referenced");
+        assert_eq!(refs, ["type:User#"], "the bare `resultType` is published under its simple name");
         assert_eq!(markers, ["ns:com.acme.UserMapper#", "stmt:com.acme.UserMapper.#", "stmt:com.acme.UserMapper.findById#", "stmt:com.acme.UserMapper.insert#"]);
         // The `findById` definition sits on the id value's range (line 2, UTF-16).
         let def = edges.definitions.iter().find(|a| a.key == "stmt:com.acme.UserMapper.findById#").unwrap();
@@ -2581,6 +3645,7 @@ mod tests {
                 "rm:com.acme.UserMapper.base#",
                 "sql:com.acme.UserMapper.cols#",
                 "stmt:com.acme.UserMapper.find#",
+                "tstmt:UserMapper.find#",
             ]
         );
         // `extends="other.ns.Parent"` is dotted (another namespace), the bare
@@ -2612,6 +3677,8 @@ mod tests {
                 "stmt:com.acme.UserMapper.findById#",
                 "stmt:com.acme.UserMapper.insert#",
                 "stmt:com.acme.UserMapper.search#",
+                "type:UserMapper#",
+                "type:com.acme.UserMapper#",
             ]
         );
         assert_eq!(refs, Vec::<String>::new(), "the namespace key is defined on both sides, never referenced");
@@ -2624,7 +3691,9 @@ mod tests {
         let mut n = Navigator::default();
         let edges = n.index(&indexed("/project/src/main/java/com/acme/UserService.java", SERVICE));
         let (defs, refs, markers) = keys(&edges);
-        assert!(defs.is_empty(), "an ordinary class defines no mapper keys");
+        // No mapper keys, but the class itself is a definition (both the FQN
+        // and the simple name, like any type): XML `type=` references resolve.
+        assert_eq!(defs, ["type:UserService#", "type:com.acme.UserService#"]);
         // `missingMapper.gone` and `com.acme.UserMapper.nostmt` are still
         // published: the graph decides whether their statements exist.
         assert_eq!(refs, ["stmt:com.acme.UserMapper.findById#", "stmt:com.acme.UserMapper.insert#", "stmt:com.acme.UserMapper.nostmt#", "stmt:missingMapper.gone#"]);
@@ -2991,12 +4060,435 @@ mod tests {
         "</mapper>\n"
     );
 
+    /// `type=`/`ofType=`/`resultType=` name Java classes; `select=` on a
+    /// nested `<association>` names another statement; `property=` values are
+    /// captured with the owner type the enclosing tag named — re-owned when a
+    /// nested `<collection ofType>` redefines it.
+    #[test]
+    fn parses_types_properties_and_select_refs() {
+        const TYPES_XML: &str = concat!(
+            "<?xml version=\"1.0\"?>\n",                                              // 0
+            "<mapper namespace=\"com.acme.OrderMapper\">\n",                          // 1
+            "  <select id=\"find\" parameterType=\"com.acme.Query\">SELECT 1</select>\n", // 2
+            "  <resultMap id=\"orderMap\" type=\"Order\">\n",                         // 3
+            "    <id property=\"id\" column=\"order_id\"/>\n",                        // 4
+            "    <result property=\"total\" column=\"total\"/>\n",                    // 5
+            "    <collection property=\"items\" ofType=\"OrderItem\">\n",             // 6
+            "      <result property=\"qty\" column=\"qty\"/>\n",                      // 7
+            "      <association property=\"buyer\" javaType=\"Buyer\" select=\"findUser\"/>\n", // 8
+            "    </collection>\n",                                                    // 9
+            "  </resultMap>\n",                                                       // 10
+            "</mapper>\n",                                                            // 11
+        );
+        let xml = parse_xml(TYPES_XML);
+        assert_eq!(
+            xml.type_refs.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["com.acme.Query", "Order", "OrderItem", "Buyer"]
+        );
+        assert_eq!(
+            xml.properties.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["id", "total", "items", "qty", "buyer"]
+        );
+        // The owner is the last type named before the property: the
+        // resultMap's `Order` for its direct children (the collection's own
+        // `items` too), the collection's `OrderItem` inside it (the
+        // association's `buyer` too), and the association's `Buyer` for its
+        // own children.
+        assert_eq!(
+            xml.property_owners.iter().map(|o| o.as_deref()).collect::<Vec<_>>(),
+            [Some("Order"), Some("Order"), Some("Order"), Some("OrderItem"), Some("OrderItem")]
+        );
+        assert_eq!(xml.select_refs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["findUser"]);
+        // The `ofType` value's range covers the value (line 6, after
+        // `<collection property="items" `).
+        let of_type = &xml.type_refs[2];
+        assert_eq!(of_type.range, Range::new(Position::new(6, 41), Position::new(6, 50)));
+    }
+
+    /// `resultType="…"` in XML jumps to the class's declaration: an FQN is
+    /// found at its package path, a bare name by searching the project (an
+    /// unrelated same-named file that does not declare the class is skipped).
+    #[test]
+    fn navigates_xml_types_to_their_classes() {
+        let host = MockHost::install();
+        add_mapper(&host, "src/main/resources/mapper/UserMapper.xml", XML);
+        host.add_file("src/main/java/com/acme/User.java", "package com.acme;\n\npublic class User {\n    private long id;\n}\n");
+        host.add_file("pom.xml", "<project/>");
+        let mut n = Navigator::default();
+        let xml = doc("/project/src/main/resources/mapper/UserMapper.xml", "xml", XML);
+        // The bare `resultType="User"` on line 2: the value starts at col 39.
+        let line = XML.lines().nth(2).unwrap();
+        let col = line.find("\"User\"").unwrap() + 1;
+        let got = n.definition(&xml, Position::new(2, col as u32));
+        assert_eq!(got.len(), 1);
+        assert!(got[0].path.ends_with("User.java"), "{}", got[0].path);
+        assert_eq!(got[0].range, Range::new(Position::new(2, 13), Position::new(2, 17)));
+
+        // An FQN resolves without a search: the same class spelled in full.
+        let fqn_xml = XML.replace("resultType=\"User\"", "resultType=\"com.acme.User\"");
+        let xml = doc(&xml.path, "xml", &fqn_xml);
+        let line = fqn_xml.lines().nth(2).unwrap();
+        let col = line.find("\"com.acme").unwrap() + 1;
+        let got = n.definition(&xml, Position::new(2, col as u32));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].range, Range::new(Position::new(2, 13), Position::new(2, 17)));
+
+        // A same-named file that declares another type proves nothing: the
+        // next candidate wins, and none resolve when no candidate declares it.
+        let host2 = MockHost::install();
+        host2.add_file("src/main/java/other/User.java", "package other;\nclass Unrelated {\n}\n");
+        add_mapper(&host2, "src/main/resources/mapper/UserMapper.xml", XML);
+        host2.add_file("pom.xml", "<project/>");
+        let xml = doc("/project/src/main/resources/mapper/UserMapper.xml", "xml", XML);
+        assert!(Navigator::default().definition(&xml, Position::new(2, 40)).is_empty());
+    }
+
+    /// A JDK type (`java.util.HashMap`) has no declaration in the project: it
+    /// links nowhere — and never spends a bare-name lookup, so a `HashMap`
+    /// project class after it still resolves under the same budget.
+    #[test]
+    fn jdk_types_skip_the_lookup_and_keep_the_budget() {
+        const JDK_XML: &str = concat!(
+            "<?xml version=\"1.0\"?>\n",                                        // 0
+            "<mapper namespace=\"fingerprint\">\n",                             // 1
+            "  <select id=\"all\" parameterType=\"java.util.HashMap\">SELECT 1</select>\n", // 2
+            "  <select id=\"one\" parameterType=\"HashMap\">SELECT 1</select>\n", // 3
+            "</mapper>\n",                                                      // 4
+        );
+        let host = MockHost::install();
+        // A project class named `HashMap` exists (so the bare-name search has
+        // a candidate) and a `java/util` directory does not.
+        host.add_file("src/main/java/vo/HashMap.java", "package vo;\n\npublic class HashMap {\n}\n");
+        host.add_file("pom.xml", "<project/>");
+        let mut n = Navigator::default();
+        let xml = doc("/project/src/main/resources/mapper/fingerprint.xml", "xml", JDK_XML);
+
+        // The JDK FQN on line 2: no link.
+        let line2 = JDK_XML.lines().nth(2).unwrap();
+        let fqn_col = line2.find("\"java.util").unwrap() + 1;
+        assert!(n.definition(&xml, Position::new(2, fqn_col as u32)).is_empty());
+
+        // The bare `HashMap` on line 3 still resolves to the project class:
+        // the JDK miss above must not have spent the budget.
+        let line3 = JDK_XML.lines().nth(3).unwrap();
+        let bare_col = line3.find("\"HashMap\"").unwrap() + 1;
+        let got = n.definition(&xml, Position::new(3, bare_col as u32));
+        assert_eq!(got.len(), 1);
+        assert!(got[0].path.ends_with("vo/HashMap.java"), "{}", got[0].path);
+
+        // And the FQN miss never entered the bare-name budget either: 16 more
+        // distinct project types still resolve in the same editor call.
+        let mut many = String::from("<?xml version=\"1.0\"?>\n<mapper namespace=\"many\">\n");
+        for i in 0..16 {
+            many.push_str(&format!("  <select id=\"s{i}\" parameterType=\"T{i}\">SELECT 1</select>\n"));
+        }
+        many.push_str("</mapper>\n");
+        for i in 0..16 {
+            host.add_file(&format!("src/main/java/p/T{i}.java"), &format!("package p;\n\npublic class T{i} {{\n}}\n"));
+        }
+        let many_doc = doc("/project/src/main/resources/mapper/many.xml", "xml", &many);
+        let mut n = Navigator::default();
+        assert_eq!(n.links(&many_doc).len(), 16, "every JDK-free type resolves in one call");
+    }
+
+    /// The index resolves type references through the graph: every class
+    /// defines its FQN key and its simple-name key, every XML type attribute
+    /// references the name as spelled — a bare `resultType="User"` matches
+    /// every same-named class, an FQN only its exact one.
+    #[test]
+    fn indexes_type_definitions_and_references() {
+        // A plain class in the project defines both keys.
+        let _host = MockHost::install();
+        let mut n = Navigator::default();
+        let edges = n.index(&indexed("src/main/java/com/acme/User.java", "package com.acme;\n\npublic class User {\n}\n"));
+        let (defs, _, _) = keys(&edges);
+        assert_eq!(defs, ["type:User#", "type:com.acme.User#"]);
+
+        // The XML's bare `resultType="User"` references the simple name.
+        let edges = n.index(&indexed("/project/src/main/resources/mapper/UserMapper.xml", XML));
+        let (_, refs, _) = keys(&edges);
+        assert_eq!(refs, ["type:User#"]);
+
+        // A dotted value references the FQN only.
+        let fqn = XML.replace("resultType=\"User\"", "resultType=\"com.acme.User\"");
+        let edges = n.index(&indexed("/project/src/main/resources/mapper/UserMapper.xml", &fqn));
+        let (_, refs, _) = keys(&edges);
+        assert_eq!(refs, ["type:com.acme.User#"]);
+
+        // A file without a package line defines no type keys: the FQN the
+        // indexer would build is unknowable from the text alone.
+        let edges = n.index(&indexed("src/main/java/User.java", "public class User {\n}\n"));
+        let (defs, _, _) = keys(&edges);
+        assert!(defs.is_empty());
+    }
+
+    /// A class's fields and getters, as `class_members` reads them: field
+    /// declarations (`with` and without an initializer), `get`/`is` getters
+    /// whose property is the first `return <name>;` of the body (else the
+    /// getter's name decapitalized), while static blocks, inner classes and
+    /// unrelated methods contribute nothing, and duplicates stay unique.
+    #[test]
+    fn reads_class_members() {
+        const CLASS: &str = concat!(
+            "package com.acme;\n",                                                    // 0
+            "public class User {\n",                                                  // 1
+            "    private long id;\n",                                                 // 2
+            "    private String name = \"x\";\n",                                     // 3
+            "    public static User STATIC_REF;\n",                                   // 4
+            "    static {\n",                                                         // 5
+            "        int boot = 1;\n",                                                // 6
+            "    }\n",                                                                // 7
+            "    public long getId() {\n",                                            // 8
+            "        return id;\n",                                                   // 9
+            "    }\n",                                                                // 10
+            "    public boolean isEmpty() { return name == null; }\n",                // 11
+            "    public String getName() {\n",                                        // 12
+            "        // return ghost;\n",                                            // 13
+            "        return name;\n",                                                 // 14
+            "    }\n",                                                                // 15
+            "    public User withId(long id) {\n",                                    // 16
+            "        this.id = id;\n",                                                // 17
+            "        return this;\n",                                                 // 18
+            "    }\n",                                                                // 19
+            "    public class Inner {\n",                                             // 20
+            "        int inner = 1;\n",                                               // 21
+            "    }\n",                                                                // 22
+            "    public String describe() { return \"id\"; }\n",                      // 23
+            "}\n",                                                                    // 24
+        );
+        let members = class_members(CLASS, "User");
+        let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+        // `STATIC_REF` is a field like the rest; `getId` dedupes against the
+        // `id` field it returns; the inner class's `inner` is skipped.
+        assert_eq!(names, ["id", "name", "STATIC_REF", "empty"]);
+        let empty = members.iter().find(|m| m.name == "empty").unwrap();
+        assert_eq!(empty.range, Range::new(Position::new(11, 21), Position::new(11, 26)));
+        // The `name` property dedupes against the field caught first: its
+        // range is the field's (line 3), not the getter's `return name;`.
+        let name = members.iter().find(|m| m.name == "name").unwrap();
+        assert_eq!(name.range, Range::new(Position::new(3, 19), Position::new(3, 23)));
+        // A class the file does not declare has no members.
+        assert!(class_members(CLASS, "Missing").is_empty());
+    }
+
+    /// `property="id"` in a resultMap of `User` jumps to the field, in the
+    /// class file the type search found; the index side resolves the same
+    /// pair through the graph (`prop:` keys).
+    #[test]
+    fn navigates_properties_to_members() {
+        const USER_CLASS: &str = concat!(
+            "package com.acme;\n",              // 0
+            "public class User {\n",            // 1
+            "    private long id;\n",           // 2
+            "    private String userName;\n",   // 3
+            "    public long getId() {\n",      // 4
+            "        return id;\n",             // 5
+            "    }\n",                          // 6
+            "    public String getUserName() {\n", // 7
+            "        return userName;\n",       // 8
+            "    }\n",                          // 9
+            "}\n",                              // 10
+        );
+        const PROPS_XML: &str = concat!(
+            "<?xml version=\"1.0\"?>\n",                                        // 0
+            "<mapper namespace=\"com.acme.UserMapper\">\n",                     // 1
+            "  <resultMap id=\"userMap\" type=\"User\">\n",                     // 2
+            "    <id property=\"id\" column=\"user_id\"/>\n",                   // 3
+            "    <result property=\"userName\" column=\"user_name\"/>\n",       // 4
+            "    <result property=\"ghost\" column=\"ghost\"/>\n",              // 5
+            "  </resultMap>\n",                                                 // 6
+            "</mapper>\n",                                                      // 7
+        );
+        let host = MockHost::install();
+        host.add_file("src/main/java/com/acme/User.java", USER_CLASS);
+        add_mapper(&host, "src/main/resources/mapper/UserMapper.xml", PROPS_XML);
+        host.add_file("pom.xml", "<project/>");
+        let mut n = Navigator::default();
+        let xml = doc("/project/src/main/resources/mapper/UserMapper.xml", "xml", PROPS_XML);
+
+        // `property="id"` → the field (line 2), `property="userName"` → the
+        // getter's returned field (line 3, deduped against the field the
+        // member scan caught first); a property of no member links nowhere.
+        let line = PROPS_XML.lines().nth(3).unwrap();
+        let col = line.find("\"id\"").unwrap() + 1;
+        let got = n.definition(&xml, Position::new(3, col as u32));
+        assert_eq!(got.len(), 1);
+        assert!(got[0].path.ends_with("User.java"), "{}", got[0].path);
+        assert_eq!(got[0].range, Range::new(Position::new(2, 17), Position::new(2, 19)));
+        let line = PROPS_XML.lines().nth(4).unwrap();
+        let col = line.find("\"userName\"").unwrap() + 1;
+        let got = n.definition(&xml, Position::new(4, col as u32));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].range, Range::new(Position::new(3, 19), Position::new(3, 27)));
+        let line = PROPS_XML.lines().nth(5).unwrap();
+        let col = line.find("\"ghost\"").unwrap() + 1;
+        assert!(n.definition(&xml, Position::new(5, col as u32)).is_empty());
+
+        // The index publishes the same pair: the class defines
+        // `prop:com.acme.User.id#` (and `userName`), the XML references it.
+        let mut n = Navigator::default();
+        let edges = n.index(&indexed("src/main/java/com/acme/User.java", USER_CLASS));
+        let (defs, _, _) = keys(&edges);
+        assert!(
+            defs.contains(&"prop:com.acme.User.id#".to_owned()) && defs.contains(&"prop:com.acme.User.userName#".to_owned()),
+            "{defs:?}"
+        );
+        let edges = n.index(&indexed("/project/src/main/resources/mapper/UserMapper.xml", PROPS_XML));
+        let (_, refs, _) = keys(&edges);
+        assert_eq!(refs, ["prop:User.ghost#", "prop:User.id#", "prop:User.userName#", "type:User#"]);
+    }
+
+    /// `<association select="…">` / `<collection select="…">` names another
+    /// statement: a bare id in this namespace, a dotted one in another
+    /// mapper's; the index side references the same `stmt:` keys.
+    #[test]
+    fn navigates_nested_statement_calls() {
+        const ORDERS_XML: &str = concat!(
+            "<?xml version=\"1.0\"?>\n",                                                   // 0
+            "<mapper namespace=\"com.acme.OrderMapper\">\n",                               // 1
+            "  <resultMap id=\"orderMap\" type=\"Order\">\n",                              // 2
+            "    <collection property=\"items\" ofType=\"OrderItem\" select=\"findItems\"/>\n", // 3
+            "    <association property=\"buyer\" javaType=\"Buyer\" select=\"com.acme.UserMapper.findById\"/>\n", // 4
+            "  </resultMap>\n",                                                            // 5
+            "  <select id=\"findItems\" resultType=\"OrderItem\">SELECT 1</select>\n",     // 6
+            "</mapper>\n",                                                                 // 7
+        );
+        let host = MockHost::install();
+        host.add_file("src/main/java/com/acme/OrderMapper.java", "package com.acme;\npublic interface OrderMapper {\n}\n");
+        add_mapper(&host, "src/main/resources/mapper/OrderMapper.xml", ORDERS_XML);
+        add_mapper(&host, "src/main/resources/mapper/UserMapper.xml", XML);
+        host.add_file("pom.xml", "<project/>");
+        let mut n = Navigator::default();
+        let xml = doc("/project/src/main/resources/mapper/OrderMapper.xml", "xml", ORDERS_XML);
+
+        // The bare `select="findItems"` → this file's `<select id="findItems">`.
+        let line = ORDERS_XML.lines().nth(3).unwrap();
+        let col = line.find("\"findItems\"").unwrap() + 1;
+        let got = n.definition(&xml, Position::new(3, col as u32));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].path, xml.path);
+        assert_eq!(got[0].range, parse_xml(ORDERS_XML).statements[0].range);
+
+        // The dotted `select="com.acme.UserMapper.findById"` → the other
+        // mapper's statement id.
+        let line = ORDERS_XML.lines().nth(4).unwrap();
+        let col = line.find("\"com.acme").unwrap() + 1;
+        let got = n.definition(&xml, Position::new(4, col as u32));
+        assert_eq!(got.len(), 1);
+        assert!(got[0].path.ends_with("UserMapper.xml"), "{}", got[0].path);
+        assert_eq!(got[0].range, parse_xml(XML).statements[0].range);
+
+        // The index: both calls reference `stmt:` keys spelled in full.
+        let mut n = Navigator::default();
+        let edges = n.index(&indexed("/project/src/main/resources/mapper/OrderMapper.xml", ORDERS_XML));
+        let (_, refs, _) = keys(&edges);
+        assert!(
+            refs.contains(&"stmt:com.acme.OrderMapper.findItems#".to_owned())
+                && refs.contains(&"stmt:com.acme.UserMapper.findById#".to_owned()),
+            "{refs:?}"
+        );
+    }
+
     fn result_setup() -> MockHost {
         let host = MockHost::install();
         host.add_file("src/main/java/com/acme/UserMapper.java", RESULT_JAVA);
         add_mapper(&host, "src/main/resources/mapper/UserMapper.xml", RESULT_XML);
         host.add_file("pom.xml", "<project/>");
         host
+    }
+
+    /// OGNL expressions (`<if test>`, `<when test>`, `<bind value>`,
+    /// `<foreach collection>`) are captured with their owner type, and the
+    /// expression's first identifier jumps to the parameter type's property:
+    /// on the interactive path as a link on the identifier itself, in the
+    /// index as a `prop:` reference with the same narrow range.
+    #[test]
+    fn navigates_ognl_roots_to_members() {
+        const OGNL_XML: &str = concat!(
+            "<?xml version=\"1.0\"?>\n",                                                  // 0
+            "<mapper namespace=\"com.acme.QueryMapper\">\n",                              // 1
+            "  <select id=\"find\" parameterType=\"com.acme.Query\">\n",                  // 2
+            "    select * from t\n",                                                      // 3
+            "    <where>\n",                                                              // 4
+            "      <if test=\"name != null\">and name = #{name}</if>\n",                  // 5
+            "      <if test=\"user.age &gt; 18\">and adult</if>\n",                      // 6
+            "      <foreach collection=\"ids\" open=\"(\" close=\")\">#{id}</foreach>\n", // 7
+            "      <bind name=\"pat\" value=\"'%' + user.name + '%'\"/>\n",               // 8
+            "      <if test=\"@com.acme.Util@ok()\">and x</if>\n",                        // 9
+            "    </where>\n",                                                             // 10
+            "  </select>\n",                                                              // 11
+            "</mapper>\n",                                                                // 12
+        );
+        const QUERY_CLASS: &str = concat!(
+            "package com.acme;\n",           // 0
+            "public class Query {\n",        // 1
+            "    private String name;\n",    // 2
+            "    private User user;\n",      // 3
+            "    private java.util.List<Long> ids;\n", // 4
+            "}\n",                           // 5
+        );
+        let host = MockHost::install();
+        host.add_file("src/main/java/com/acme/Query.java", QUERY_CLASS);
+        add_mapper(&host, "src/main/resources/mapper/QueryMapper.xml", OGNL_XML);
+        host.add_file("pom.xml", "<project/>");
+
+        // The parse: five OGNL values, each owned by `com.acme.Query` (the
+        // statement's `parameterType`); the static `@…@` expression too — the
+        // root search rejects it later.
+        let xml_parsed = parse_xml(OGNL_XML);
+        assert_eq!(
+            xml_parsed.ognl_refs.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["name != null", "user.age &gt; 18", "ids", "'%' + user.name + '%'", "@com.acme.Util@ok()"]
+        );
+        assert!(xml_parsed.ognl_owners.iter().all(|o| o.as_deref() == Some("com.acme.Query")));
+        // The root identifier of each expression, with its offset in
+        // characters: the entity `&gt;` counts for the columns it shows, the
+        // string literal in the `bind` is stepped over so the `user` inside
+        // stays the root, the static `@…@` names a class, not a property.
+        assert_eq!(ognl_root("name != null"), Some((0, "name".to_owned())));
+        assert_eq!(ognl_root("user.age &gt; 18"), Some((0, "user".to_owned())));
+        assert_eq!(ognl_root("18 &gt; user.age"), Some((8, "user".to_owned())));
+        assert_eq!(ognl_root("'%' + user.name + '%'"), Some((6, "user".to_owned())));
+        assert_eq!(ognl_root("&quot;x&quot; == user.name"), Some((17, "user".to_owned())));
+        assert_eq!(ognl_root("@com.acme.Util@ok()"), None);
+        assert_eq!(ognl_root("100 != total"), Some((7, "total".to_owned())), "a number is skipped, the property behind it is the root");
+
+        let mut n = Navigator::default();
+        let xml = doc("/project/src/main/resources/mapper/QueryMapper.xml", "xml", OGNL_XML);
+        // `name` in `test="name != null"` (line 5, value starts at col 16) →
+        // the field.
+        let got = n.definition(&xml, Position::new(5, 16));
+        assert_eq!(got.len(), 1);
+        assert!(got[0].path.ends_with("Query.java"), "{}", got[0].path);
+        assert_eq!(got[0].range, Range::new(Position::new(2, 19), Position::new(2, 23)));
+        // `user` in `test="user.age &gt; 18"` → the `user` field; `age` (a
+        // property of User, not Query) does not resolve here.
+        let got = n.definition(&xml, Position::new(6, 16));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].range, Range::new(Position::new(3, 17), Position::new(3, 21)));
+        assert!(n.definition(&xml, Position::new(6, 21)).is_empty());
+        // `ids` in `collection="ids"` (value starts at col 27) → the field.
+        let got = n.definition(&xml, Position::new(7, 27));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].range, Range::new(Position::new(4, 33), Position::new(4, 36)));
+        // The static `@com.acme.Util@ok()` links nowhere.
+        assert!(n.definition(&xml, Position::new(9, 20)).is_empty());
+
+        // The index: the identifier ranges are published, not the whole
+        // expressions.
+        let mut n = Navigator::default();
+        let edges = n.index(&indexed("src/main/java/com/acme/Query.java", QUERY_CLASS));
+        let (defs, _, _) = keys(&edges);
+        for key in ["prop:com.acme.Query.name#", "prop:com.acme.Query.user#", "prop:com.acme.Query.ids#"] {
+            assert!(defs.contains(&key.to_owned()), "{defs:?}");
+        }
+        let edges = n.index(&indexed("/project/src/main/resources/mapper/QueryMapper.xml", OGNL_XML));
+        let id = edges.references.iter().find(|a| a.key == "prop:com.acme.Query.name#").unwrap();
+        assert_eq!(id.range, Range::new(Position::new(5, 16), Position::new(5, 20)));
+        let user = edges.references.iter().find(|a| a.key == "prop:com.acme.Query.user#").unwrap();
+        assert_eq!(user.range, Range::new(Position::new(6, 16), Position::new(6, 20)));
+        let ids = edges.references.iter().find(|a| a.key == "prop:com.acme.Query.ids#").unwrap();
+        assert_eq!(ids.range, Range::new(Position::new(7, 27), Position::new(7, 30)));
     }
 
     #[test]
@@ -3370,6 +4862,161 @@ mod tests {
         assert_eq!(n.parsed.len(), 1, "the mapper XML is parsed once: {:?}", n.parsed.keys().collect::<Vec<_>>());
     }
 
+    /// Typed calls jump straight to the XML: `userMapper.findById(id)` in a
+    /// service whose field/parameter declares the mapper type gets a gutter
+    /// arrow and Go to Definition on the method name — no detour through
+    /// Mapper.java.
+    #[test]
+    fn navigates_typed_call_sites() {
+        const SERVICE: &str = concat!(
+            "package com.acme;\n",
+            "import com.acme.UserMapper;\n",
+            "public class UserService {\n",
+            "    private UserMapper userMapper;\n",
+            "    public User find(long id) {\n",
+            "        return userMapper.findById(id);\n",
+            "    }\n",
+            "    public void save(User u) {\n",
+            "        this.userMapper.insert(u);\n",
+            "    }\n",
+            "}\n",
+        );
+        let host = MockHost::install();
+        host.add_file("src/main/java/com/acme/UserMapper.java", JAVA);
+        host.add_file("src/main/java/com/acme/UserService.java", SERVICE);
+        add_mapper(&host, "src/main/resources/mapper/UserMapper.xml", XML);
+        host.add_file("pom.xml", "<project/>");
+        let mut n = Navigator::default();
+        let svc = doc("/project/src/main/java/com/acme/UserService.java", "java", SERVICE);
+        // Gutter arrows on both call lines, pointing at the XML ids.
+        let markers = n.line_markers(&svc);
+        assert_eq!(
+            markers.iter().map(|m| (m.line, m.tooltip.as_str())).collect::<Vec<_>>(),
+            [(5, "Go to UserMapper.xml: findById"), (8, "Go to UserMapper.xml: insert")],
+            "the method names of the typed calls link straight to the XML: {markers:?}"
+        );
+        // The marker's target really is the XML statement's id.
+        let target = markers[0].target.as_ref().unwrap();
+        assert_eq!(target.path, "/project/src/main/resources/mapper/UserMapper.xml");
+        assert_eq!(target.range.start, Position::new(2, 14));
+        // Go to Definition on the method name itself.
+        let line = SERVICE.lines().nth(5).unwrap();
+        let col = line.find("findById").unwrap() as u32 + 2;
+        let got = n.definition(&svc, Position::new(5, col));
+        assert_eq!(got.len(), 1, "Ctrl+click on the method name jumps to the XML: {got:?}");
+        assert_eq!(got[0].path, "/project/src/main/resources/mapper/UserMapper.xml");
+        assert_eq!(got[0].range.start, Position::new(2, 14));
+    }
+
+    /// The typed-call scan's negatives: calls on receivers with no same-file
+    /// mapper-typed declaration, parameter declarations, locals, Kotlin
+    /// `name: Type` properties, control-flow words and the string-call
+    /// methods — the ones that must not claim a site or must resolve.
+    #[test]
+    fn parses_typed_call_sites_and_declarations() {
+        // Method-name shapes that are not calls on a receiver.
+        let sites = parse_call_sites("if (x) { foo(); } return bar(baz());");
+        assert!(sites.is_empty(), "control-flow words and bare calls have no receiver: {sites:?}");
+        // A string-call method on a receiver is still a typed call shape —
+        // the string-call and typed-call features gate separately (a
+        // declaration must name the receiver's type for the site to resolve).
+        let sites = parse_call_sites("session.selectList(\"a.b\", p);");
+        assert_eq!(sites.len(), 1, "a receiver call is a site whatever its method is called: {sites:?}");
+        assert_eq!(sites[0].receiver, "session");
+        assert_eq!(sites[0].name, "selectList");
+        // A receiver call is found with its range on the method name.
+        let sites = parse_call_sites("this.userMapper\n    .findById(id);");
+        assert_eq!(sites.len(), 1, "a wrapped chain is one site: {sites:?}");
+        assert_eq!(sites[0].receiver, "this.userMapper");
+        assert_eq!(sites[0].name, "findById");
+        assert_eq!(sites[0].range.start, Position::new(1, 5));
+        // Java declarations: a field, a parameter, a local.
+        let decls = java_declarations(
+            "class S {\n  private UserMapper userMapper;\n  User q(UserMapper mapper, Other other) {\n    UserMapper local = userMapper;\n    mapper.findById(local.getId());\n  }\n}",
+        );
+        let got: Vec<_> = decls.iter().map(|d| (d.name.as_str(), d.type_name.as_str())).collect();
+        assert_eq!(
+            got,
+            [("userMapper", "UserMapper"), ("mapper", "UserMapper"), ("other", "Other"), ("local", "UserMapper")],
+            "`receiver.method(` shapes must not read as declarations: {got:?}"
+        );
+        // Kotlin declarations: `name: Type` properties and parameters.
+        let decls = kotlin_declarations(
+            "class S(private val userMapper: UserMapper) {\n  fun q(mapper: com.acme.UserMapper?, other: Other) {\n    userMapper.findById(1)\n  }\n}",
+        );
+        let got: Vec<_> = decls.iter().map(|d| (d.name.as_str(), d.type_name.as_str())).collect();
+        assert_eq!(got, [("userMapper", "UserMapper"), ("mapper", "UserMapper"), ("other", "Other")], "{got:?}");
+    }
+
+    /// A Kotlin service calling a Kotlin mapper interface by type resolves
+    /// the same: `userMapper.findById(id)` jumps to the XML.
+    #[test]
+    fn navigates_typed_call_sites_in_kotlin() {
+        const K_SVC: &str = "class UserService(private val userMapper: UserMapper) {\n    fun find(id: Long): User {\n        return userMapper.findById(id)\n    }\n}\n";
+        let host = MockHost::install();
+        host.add_file("src/main/kotlin/UserMapper.kt", KOTLIN);
+        host.add_file("src/main/kotlin/UserService.kt", K_SVC);
+        add_mapper(&host, "src/main/resources/mapper/UserMapper.xml", XML);
+        host.add_file("pom.xml", "<project/>");
+        let mut n = Navigator::default();
+        let svc = doc("/project/src/main/kotlin/UserService.kt", "kotlin", K_SVC);
+        let markers = n.line_markers(&svc);
+        assert_eq!(
+            markers.iter().map(|m| (m.line, m.tooltip.as_str())).collect::<Vec<_>>(),
+            [(2, "Go to UserMapper.xml: findById")],
+            "the Kotlin call site links to the XML: {markers:?}"
+        );
+        let got = n.definition(&svc, Position::new(2, 30));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].range.start, Position::new(2, 14));
+    }
+
+    /// The background index resolves typed calls: the service publishes
+    /// `tstmt:{Simple}.{id}` references and markers, the XML defines the
+    /// same keys, and a mapper interface's own file publishes none.
+    #[test]
+    fn indexes_typed_call_sites() {
+        let _host = MockHost::install();
+        let mut n = Navigator::default();
+        // The XML defines the typed alias beside the full key.
+        let edges = n.index(&indexed("/project/src/main/resources/mapper/UserMapper.xml", XML));
+        let (_, refs, _) = keys(&edges);
+        assert_eq!(refs, ["type:User#"]);
+        let tdefs: Vec<_> = edges
+            .definitions
+            .iter()
+            .filter(|a| a.key.starts_with("tstmt:"))
+            .map(|a| a.key.as_str())
+            .collect();
+        assert_eq!(tdefs, ["tstmt:UserMapper.findById#", "tstmt:UserMapper.insert#"]);
+        // The interface's own file: methods, but no typed call sites.
+        let edges = n.index(&indexed("/project/src/main/java/com/acme/UserMapper.java", JAVA));
+        let (defs, refs, _) = keys(&edges);
+        assert!(refs.is_empty(), "the interface defines, never references: {refs:?}");
+        assert!(defs.iter().all(|k| !k.starts_with("tstmt:")));
+        // The service: one reference and marker per typed call site.
+        const SERVICE: &str = concat!(
+            "package com.acme;\n",
+            "public class UserService {\n",
+            "    private UserMapper userMapper;\n",
+            "    public User find(long id) { return userMapper.findById(id); }\n",
+            "    public void save(User u) { this.userMapper.insert(u); }\n",
+            "    public Object raw(long id) { return session.selectList(\"com.acme.UserMapper.findById\", id); }\n",
+            "}\n",
+        );
+        let edges = n.index(&indexed("/project/src/main/java/com/acme/UserService.java", SERVICE));
+        let (_, refs, markers) = keys(&edges);
+        assert_eq!(
+            refs,
+            ["stmt:com.acme.UserMapper.findById#", "tstmt:UserMapper.findById#", "tstmt:UserMapper.insert#"],
+            "the string call keeps its full key, the typed calls publish the alias: {refs:?}"
+        );
+        assert_eq!(refs, markers, "call sites are markers too");
+        // The reference sits on the method name, not the whole call.
+        let site = edges.references.iter().find(|a| a.key == "tstmt:UserMapper.findById#").unwrap();
+        assert_eq!(site.range.start, Position::new(3, 50));
+    }
+
     /// An edited mapper XML is re-parsed: the cached parse of the old text
     /// must not be served after the file changed.
     #[test]
@@ -3619,6 +5266,158 @@ mod tests {
             ["com.acme.OrderMapper.findById", "com.acme.UserMapper.findById"],
             "a partly filled index must not hide the other mappers"
         );
+    }
+
+    /// One namespace split over two XMLs (`mapper/` holds the generator's
+    /// statements, `mapper/extend/` the hand-written ones — issue #1): the
+    /// interface's methods resolve in *both* files, each arrow pointing at the
+    /// file that really defines the id, and statement calls to the extend
+    /// file's ids jump there too. Before the fix, only one file was kept per
+    /// namespace and the other's statements had no arrows.
+    #[test]
+    fn navigates_a_namespace_split_over_two_xmls() {
+        // The generated statements (main file) — a subset of the interface's.
+        const MAIN_XML: &str = concat!(
+            "<?xml version=\"1.0\"?>\n",                                            // 0
+            "<mapper namespace=\"com.acme.UserDeptMapper\">\n",                     // 1
+            "  <select id=\"selectByPrimaryKey\" resultType=\"User\">SELECT 1</select>\n", // 2
+            "  <insert id=\"insert\">INSERT 1</insert>\n",                          // 3
+            "</mapper>\n",                                                          // 4
+        );
+        // The hand-written statements (extend file, same namespace).
+        const EXTEND_XML: &str = concat!(
+            "<?xml version=\"1.0\"?>\n",                                            // 0
+            "<mapper namespace=\"com.acme.UserDeptMapper\">\n",                     // 1
+            "  <select id=\"insertBatch\">INSERT MANY</select>\n",                  // 2
+            "  <select id=\"getDeptTreeList\">SELECT TREE</select>\n",              // 3
+            "</mapper>\n",                                                          // 4
+        );
+        const IFACE: &str = concat!(
+            "package com.acme;\n\n",
+            "public interface UserDeptMapper {\n",
+            "    User selectByPrimaryKey(Long id);\n",
+            "    int insert(User user);\n",
+            "    int insertBatch(@Param(\"list\") java.util.List<User> list);\n",
+            "    java.util.List<User> getDeptTreeList(String code);\n",
+            "}\n"
+        );
+        let host = MockHost::install();
+        host.add_file("src/main/java/com/acme/UserDeptMapper.java", IFACE);
+        host.add_file("src/main/resources/mapper/UserDeptMapper.xml", MAIN_XML);
+        host.add_file("src/main/resources/mapper/extend/UserDeptMapper.xml", EXTEND_XML);
+        host.add_file("pom.xml", "<project/>");
+        let mut n = Navigator::default();
+
+        // Interface → XML: both files' statements get arrows, each pointing
+        // into its own file.
+        let java = doc("/project/src/main/java/com/acme/UserDeptMapper.java", "java", IFACE);
+        let markers: Vec<(u32, String, String)> = n
+            .line_markers(&java)
+            .into_iter()
+            .map(|m| {
+                let t = m.target.as_ref().unwrap();
+                (m.line, t.path.clone(), m.tooltip)
+            })
+            .collect();
+        assert_eq!(markers.len(), 4, "all four methods have arrows: {markers:?}");
+        for (line, path, tooltip) in &markers {
+            let want = if *line == 3 || *line == 4 {
+                ("src/main/resources/mapper/UserDeptMapper.xml", MAIN_XML)
+            } else {
+                ("src/main/resources/mapper/extend/UserDeptMapper.xml", EXTEND_XML)
+            };
+            assert!(path.contains(want.0), "line {line}: {path} not in the right file");
+            parse_xml(want.1).statements.iter().find(|s| tooltip.contains(&s.name)).expect("the tooltip names a statement of the file");
+        }
+        // Precise targets: the extend file's `insertBatch` id.
+        let got = n.definition(&java, Position::new(5, 9));
+        assert_eq!(got.len(), 1);
+        assert!(got[0].path.contains("extend"), "{}", got[0].path);
+        assert_eq!(got[0].range, Range::new(Position::new(2, 14), Position::new(2, 25)));
+
+        // A statement call naming the extend file's id jumps there too.
+        let service = "package service;\npublic class DeptService {\n    Object save(Object u) { return session.insert(\"com.acme.UserDeptMapper.insertBatch\", u); }\n}\n";
+        host.add_file("src/main/java/service/DeptService.java", service);
+        let service = doc("/project/src/main/java/service/DeptService.java", "java", service);
+        let markers = n.line_markers(&service);
+        assert_eq!(markers.len(), 1);
+        let target = markers[0].target.as_ref().unwrap();
+        assert!(target.path.contains("extend"), "{}", target.path);
+        assert_eq!(target.range, Range::new(Position::new(2, 14), Position::new(2, 25)));
+
+        // A cross-file `select="ns.id"` from another mapper's resultMap also
+        // resolves (anchor_target searches the whole namespace).
+        const NESTED_XML: &str = concat!(
+            "<?xml version=\"1.0\"?>\n",                                           // 0
+            "<mapper namespace=\"com.acme.OtherMapper\">\n",                        // 1
+            "  <resultMap id=\"rm\" type=\"User\">\n",                              // 2
+            "    <association property=\"dept\" select=\"com.acme.UserDeptMapper.getDeptTreeList\"/>\n", // 3
+            "  </resultMap>\n",                                                     // 4
+            "</mapper>\n",                                                          // 5
+        );
+        host.add_file("src/main/resources/mapper/OtherMapper.xml", NESTED_XML);
+        let other = doc("/project/src/main/resources/mapper/OtherMapper.xml", "xml", NESTED_XML);
+        let got = n.definition(&other, Position::new(3, 50));
+        assert_eq!(got.len(), 1);
+        assert!(got[0].path.contains("extend"), "{}", got[0].path);
+        assert_eq!(got[0].range, Range::new(Position::new(3, 14), Position::new(3, 29)));
+
+        // Search Everywhere lists the namespace's statements from both files.
+        let ctx = host.invocation();
+        let page = n.search("statements", "com.acme.UserDeptMapper.", 20, &ctx).unwrap();
+        let titles: Vec<&str> = page.items.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(titles, ["selectByPrimaryKey", "insert", "insertBatch", "getDeptTreeList"], "both files' statements, file order");
+        let SearchTarget::Location(loc) = &page.items[2].target else { panic!("not a location") };
+        assert!(loc.path.contains("extend"), "{}", loc.path);
+    }
+
+    /// The index keeps *all* of a namespace's files across sessions: a
+    /// persisted entry with two paths still answers for both.
+    #[test]
+    fn persists_a_split_namespace() {
+        const MAIN: &str = "<?xml version=\"1.0\"?>\n<mapper namespace=\"com.acme.UserMapper\">\n  <select id=\"findById\">SELECT 1</select>\n</mapper>\n";
+        const EXTEND: &str = "<?xml version=\"1.0\"?>\n<mapper namespace=\"com.acme.UserMapper\">\n  <select id=\"insertBatch\">INSERT MANY</select>\n</mapper>\n";
+        let _host = MockHost::install();
+        let host_files = [
+            ("src/main/resources/mapper/UserMapper.xml", MAIN),
+            ("src/main/resources/mapper/extend/UserMapper.xml", EXTEND),
+        ];
+        // One search handler answering both files for the namespace query.
+        let host = _host;
+        host.add_file("pom.xml", "<project/>");
+        host.add_file("src/main/java/com/acme/UserMapper.java", "package com.acme;\npublic interface UserMapper {\n    void findById(Long id);\n    void insertBatch(java.util.List<Long> ids);\n}\n");
+        for (path, text) in host_files {
+            host.add_file(path, text);
+        }
+        host.on_search(move |query, _| {
+            let namespace = query.pattern.split(r#"["']"#).nth(1).unwrap_or_default().replace('\\', "");
+            let mut matches = Vec::new();
+            for (path, text) in host_files {
+                if let Some(line) = text.lines().position(|l| l.contains(&format!("namespace=\"{namespace}\""))) {
+                    matches.push(TextMatch {
+                        location: Location {
+                            path: format!("/project/{path}"),
+                            range: Range::new(Position::new(line as u32, 0), Position::new(line as u32, 0)),
+                        },
+                        line: String::new(),
+                    });
+                }
+            }
+            Ok(TextSearch { matches, limit_hit: false })
+        });
+        let mut n = Navigator::default();
+        let java = doc(
+            "/project/src/main/java/com/acme/UserMapper.java",
+            "java",
+            "package com.acme;\npublic interface UserMapper {\n    void findById(Long id);\n    void insertBatch(java.util.List<Long> ids);\n}\n",
+        );
+        assert_eq!(n.line_markers(&java).len(), 2, "both files' statements resolve");
+        n.deactivate();
+
+        // The next session loads the index (both paths) and still answers.
+        let mut n = Navigator::default();
+        n.activate(&Context::default()).unwrap();
+        assert_eq!(n.line_markers(&java).len(), 2, "the persisted entry holds both files");
     }
 
 }

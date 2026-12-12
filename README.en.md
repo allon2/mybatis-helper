@@ -10,13 +10,15 @@ A [MyBatis](https://mybatis.org/mybatis-3/) framework plugin for [OpenIDEA](http
 
 | Language | Scope |
 |---|---|
-| Java | mapper interface navigation, annotation SQL (`#{…}`/`${…}`) navigation and completion, `@ResultMap`, statement calls by name, statement id completion |
-| Kotlin | mapper interface navigation (gutter arrows + Go to Definition, since 0.7.1) |
+| Java | mapper interface navigation, annotation SQL (`#{…}`/`${…}`) navigation and completion, `@ResultMap`, statement calls by name, typed calls straight to the XML, statement id completion |
+| Kotlin | mapper interface navigation (gutter arrows + Go to Definition, since 0.7.1), typed calls straight to the XML |
 | XML | mapper XML: navigation and id completion for statements, resultMaps and `<sql>`/`<include>`, `#{parameter}` completion |
 
 ## Features
 
 - **Mapper ↔ XML navigation** — a mapper interface (`com.acme.UserMapper`) and the XML with `<mapper namespace="com.acme.UserMapper">` point at each other: gutter arrows and Go to Definition on the namespace, methods and statement ids. The interface may be written in Java or Kotlin.
+- **Typed calls, straight to the XML** — in a service, `userMapper.findById(id)` jumps from the method name straight to the XML statement's `id` (gutter arrow + Go to Definition), like MybatisX and without the detour through `Mapper.java`. The receiver's declared type in the same file (a field, parameter or local) names the interface; Java and Kotlin services both work.
+- **Inside the XML** — `resultType`/`parameterType`/`type`/`javaType`/`ofType` jump to the Java class, `property="…"` jumps to the field or getter of the class the enclosing tag named, `<association select>`/`<collection select>` jump to the other statement, and the first identifier of an OGNL expression (`<if test>`, `<foreach collection>`) jumps to the parameter's property. JDK/runtime classes (`java.util.HashMap`) have no project source and link nowhere.
 - **Result maps** — `@ResultMap` navigates to `@Results(id)` / XML `<resultMap>`, and `resultMap=` / `extends` in XML jump too.
 - **Sql fragments** — `<include refid="…">` navigates to `<sql id>`, with refid completion.
 - **Annotation SQL** — `#{…}` / `${…}` in `@Select` / `@Insert` / `@Update` / `@Delete` navigates to `@Param` / parameters and completes them; pure-annotation mappers need no XML.
@@ -24,6 +26,7 @@ A [MyBatis](https://mybatis.org/mybatis-3/) framework plugin for [OpenIDEA](http
 - **Search Everywhere** — type `namespace.id` (e.g. `com.acme.UserMapper.findById`) into the search box to jump straight to the statement's position in the mapper XML. The plugin adds its own **MyBatis Statements** tab; a bare id (`findById`) matches by prefix across the project's namespaces, and a namespace with a trailing dot lists all of its statements.
 - **Background full-project indexing** — every mapper XML, mapper interface and statement call string in the project is indexed in the background by the host's document indexers, so navigation answers from the in-memory graph without waiting on an interactive call, and the editor shows indexing progress.
 - **Cross-module lookup** — when the mapper XML and its callers live in different module roots of a workspace, the plugin keeps looking in the other open projects (by file name first, then by a `namespace` search); the background sweep can be cancelled at any time.
+- **One namespace, several XMLs** — a namespace split over `mapper/Foo.xml` plus hand-written `mapper/extend/Foo.xml` (the common generator layout) resolves whole: interface methods get arrows into both files, and statement calls and Search Everywhere cover all of them.
 - **Persisted index** — the namespace→XML index is written to the plugin's storage when projects are switched or the IDE exits cleanly and restored on the next start; every entry is re-proven by reading the XML, so a moved or deleted mapper heals on its own.
 
 ## Install
@@ -51,6 +54,7 @@ openidea-plugin link .
 
 ## Changelog (summary)
 
+- **0.7.2** — typed calls straight to the XML: `userMapper.findById(id)` in a service jumps to the statement id without the detour through Mapper.java; inside the XML: types (`resultType`/`type`/`ofType`/`javaType`) jump to the class, `property=` jumps to the field or getter, nested `select=` jumps to the statement, and an OGNL expression's first identifier jumps to the parameter's property; a namespace split over several XMLs (mapper/ + extend/) resolves whole.
 - **0.7.1** — Kotlin mapper interfaces: gutter arrows and Go to Definition work when the interface is written in Kotlin, in the editor and from the background index.
 - **0.7.0** — Search Everywhere: type `namespace.id` to jump straight to the statement in the mapper XML, on its own **MyBatis Statements** tab.
 - **0.6.0** — the whole project is indexed in the background: every mapper XML, mapper interface and statement call gets its gutter arrow and Go to Definition from the host's index, and the editor shows indexing progress.

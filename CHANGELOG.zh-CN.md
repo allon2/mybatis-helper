@@ -1,5 +1,14 @@
 # 更新日志
 
+## 0.7.2
+
+- **类型化调用跳转** — 普通类(Service)里的 `userMapper.findById(id)` 直接跳到 mapper XML 的 `<select id="findById">`:调用行有行号槽箭头,方法名支持 Go to Definition,不必绕道 `Mapper.java`。接收者的声明类型写在同一文件里(`private UserMapper userMapper;` —— 字段、构造器/`@Autowired` 参数或局部变量)即可;Java 与 Kotlin 的 Service 都支持。与 MybatisX 相同的体验,但不用离开 Service。
+- **类型跳转** — 语句上的 `resultType`/`parameterType`、resultMap 上的 `type`、嵌套映射上的 `javaType`/`ofType` 可跳到 Java 类的声明,编辑器内与后台索引均生效。全限定名解析到确切的类;裸名(如 `resultType="User"`)匹配所有同名的类,与 MyBatis 别名的行为一致。JDK/运行时类(`java.util.HashMap`、`kotlin.*` 等)在项目里没有源码可跳,不产生链接——也不会占用后续项目类的查找配额。
+- **属性跳转** — `<id>`/`<result>`/`<association>`/`<collection>` 上的 `property="…"` 跳到外层 `type=`/`ofType=`/`parameterType` 所指类的字段或 getter;getter 归并到它返回的字段。
+- **嵌套语句调用** — `<association select="…">` / `<collection select="…">` 跳到所指语句:裸 id 在本命名空间内解析,带点的 id 解析到其他 mapper。
+- **OGNL 跳转** — `<if test>` / `<when test>` / `<bind value>` / `<foreach collection>` 里表达式的首个标识符跳到参数类型的属性(`user.age > 18` 链接 `user`);字符串字面量与 `@Class@method` 静态引用不链接。
+- **一个命名空间对应多个 XML** — 命名空间拆成 `mapper/Foo.xml` 加手写的 `mapper/extend/Foo.xml`(generator 的常见落地方式)时按整体解析:接口方法在**两个**文件里都有箭头,各自指向真正定义该 id 的文件;语句调用、`resultMap=`/`select=` 引用与搜索框定位同样覆盖命名空间的全部文件。此前只保留找到的第一个文件,extend 文件里的语句没有箭头。
+
 ## 0.7.1
 
 - **Kotlin mapper 接口** — mapper 接口用 Kotlin 编写时,行号槽箭头与 Go to Definition 同样可用:方法跳到 XML 语句,XML 的命名空间与语句 id 跳回 Kotlin 声明,XML 里的 `#{…}` 补全也能看到 Kotlin 参数(含 `@Param("…")`)。与接口不同名的文件通过项目搜索查找,后台索引同样覆盖 `.kt` 文件。

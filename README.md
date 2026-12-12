@@ -10,13 +10,15 @@
 
 | 语言 | 支持范围 |
 |---|---|
-| Java | mapper 接口跳转、注解 SQL(`#{…}`/`${…}`)跳转与补全、`@ResultMap`、按名语句调用、补全语句 id |
-| Kotlin | mapper 接口跳转(行号槽箭头 + Go to Definition,0.7.1 起) |
+| Java | mapper 接口跳转、注解 SQL(`#{…}`/`${…}`)跳转与补全、`@ResultMap`、按名语句调用、类型化调用直达 XML、补全语句 id |
+| Kotlin | mapper 接口跳转(行号槽箭头 + Go to Definition,0.7.1 起)、类型化调用直达 XML |
 | XML | mapper XML:语句、resultMap、`<sql>`/`<include>` 的跳转与 id 补全,`#{参数}` 补全 |
 
 ## 功能
 
 - **Mapper ↔ XML 双向跳转** — mapper 接口(`com.acme.UserMapper`)与 `<mapper namespace="com.acme.UserMapper">` 的 XML 互相指向:命名空间、方法、语句 id 上都有行号槽箭头和 Go to Definition。接口可以用 Java 或 Kotlin 编写。
+- **类型化调用直达 XML** — Service 里写 `userMapper.findById(id)` 时,方法名直接跳到 XML 语句的 `id`(行号槽箭头 + Go to Definition),与 MybatisX 相同、不必绕道 `Mapper.java`。接收者的声明类型写在同一文件里(字段、参数或局部变量),Java 与 Kotlin 都支持。
+- **XML 内部跳转** — `resultType`/`parameterType`/`type`/`javaType`/`ofType` 跳到 Java 类,`property="…"` 跳到字段或 getter,`<association select>`/`<collection select>` 跳到另一条语句,OGNL 表达式的首个标识符(`<if test>`、`<foreach collection>`)跳到参数的属性。JDK/运行时类(`java.util.HashMap`)在项目里没有源码,不产生链接。
 - **结果映射** — `@ResultMap` 跳到 `@Results(id)` 或 XML `<resultMap>`;XML 里的 `resultMap=` / `extends` 也能跳。
 - **sql 片段** — `<include refid="…">` 跳到 `<sql id>`,并支持 refid 补全。
 - **注解 SQL** — `@Select` / `@Insert` / `@Update` / `@Delete` 里的 `#{…}` / `${…}` 跳到 `@Param` / 方法参数并支持补全;纯注解 mapper 不需要 XML。
@@ -24,6 +26,7 @@
 - **搜索框定位语句** — 在搜索框输入 `命名空间.id`(如 `com.acme.UserMapper.findById`),直接跳到该语句在 mapper XML 中的位置。插件提供独立的 **MyBatis Statements** 标签页;只输 id(`findById`)时按前缀匹配项目里的各个命名空间,命名空间后加一个点则列出它的全部语句。
 - **后台全量索引** — 项目里的每个 mapper XML、mapper 接口和语句调用字符串都由宿主的 document indexers 在后台建立索引,跳转直接从内存图返回,不再等待交互式调用;编辑器会显示索引进度。
 - **跨模块查找** — 工作区里 mapper XML 与调用方不在同一模块根目录时,插件会在其他打开的项目中继续查找(优先按文件名,再按 `namespace` 搜索),后台扫描可随时取消。
+- **一个命名空间多个 XML** — 命名空间拆成 `mapper/Foo.xml` 加手写的 `mapper/extend/Foo.xml`(generator 的常见落地方式)时按整体解析:接口方法在两个文件里都有箭头,语句调用与搜索框定位也覆盖全部文件。
 - **索引持久化** — 命名空间→XML 的索引在切换项目或 IDE 正常退出时写入插件存储,下次启动直接恢复;每次使用前会重新读取 XML 校验,文件移动或删除会自动失效。
 
 ## 安装
@@ -51,6 +54,7 @@ openidea-plugin link .
 
 ## 更新日志(摘要)
 
+- **0.7.2** — 类型化调用直达 XML:Service 里的 `userMapper.findById(id)` 直接跳到语句 id,不必绕道 Mapper.java;XML 内部跳转:类型(`resultType`/`type`/`ofType`/`javaType`)跳到类,`property=` 跳到字段或 getter,嵌套 `select=` 跳到语句,OGNL 首个标识符跳到参数属性;一个命名空间拆成多个 XML(mapper/ + extend/)时按整体解析。
 - **0.7.1** — Kotlin mapper 接口:接口用 Kotlin 编写时,行号槽箭头与 Go to Definition 同样可用,编辑器内与后台索引均生效。
 - **0.7.0** — 搜索框定位语句:输入 `命名空间.id` 直接跳到 mapper XML 里的语句位置,提供独立的 MyBatis Statements 标签页。
 - **0.6.0** — 全项目后台索引:每个 mapper XML、mapper 接口和语句调用都从宿主索引获得行号槽箭头与 Go to Definition;编辑器提示索引进行中。
