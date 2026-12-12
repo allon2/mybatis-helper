@@ -1281,18 +1281,28 @@ pub struct CallSite {
 }
 
 /// A declaration of the same file: `Type name` (a field, a parameter or a
-/// local) or a Kotlin `name: Type`, with the type's text and the declaration's
-/// position (the name's start — the scope a call resolves in).
+/// local) or a Kotlin `name: Type`, with the type's text, the declaration's
+/// position (the name's start — the scope a call resolves in) and the scope's
+/// shape: `block: Some((open_line, close_line))` for a parameter or local
+/// (visible to its enclosing block's end), `None` for a field (visible to the
+/// file's end — fields are read before any method body, so order does not
+/// matter).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Declared {
     name: String,
     type_name: String,
     at: Position,
+    block: Option<(u32, u32)>,
 }
 
 impl Declared {
     fn new(name: &str, type_name: &str, at: Position) -> Self {
-        Declared { name: name.to_owned(), type_name: type_name.to_owned(), at }
+        Declared { name: name.to_owned(), type_name: type_name.to_owned(), at, block: None }
+    }
+
+    fn in_block(mut self, open: Position, close: Position) -> Self {
+        self.block = Some((open.line, close.line));
+        self
     }
 }
 
@@ -1396,11 +1406,27 @@ const TYPE_KEYWORDS: [&str; 4] = ["class", "interface", "enum", "record"];
 /// whitespace.
 fn java_declarations(text: &str) -> Vec<Declared> {
     let bytes = text.as_bytes();
-    let mut out = Vec::new();
+    let mut out: Vec<Declared> = Vec::new();
     let mut i = 0;
     // The previous identifier run's text, when the gap to the current one is
     // whitespace only (a `.` or any other joiner resets it to `None`).
     let mut prev: Option<String> = None;
+    // Brace depth (strings/comments hold no structural braces — they are
+    // skipped) and, per open brace, the line it opened on: a declaration
+    // inside depth ≥ 2 (a class body is depth 1) is a parameter or a local,
+    // and its scope ends at the close of its enclosing block. The `(` of a
+    // parameter list also opens a scope — a `depth` of parens rides along so
+    // `(UserMapper mapper, Other other)` reads at the method's brace depth and
+    // each parameter's block is the parameter list's `)`… no: parameters live
+    // to the method's *body* end, so the block recorded is the next `{` at or
+    // after the parameter list's `)` (see the `(` arm below).
+    let mut depth = 0usize;
+    let mut opens: Vec<Position> = Vec::new();
+    // For declarations just seen in a `(`-list (parameters): the indexes of
+    // the entries whose scope's open brace is awaited — the method body's `{`
+    // past the list's `)`. Every `,`/`)`-terminated pairing joins the wait, so
+    // a whole parameter list is scoped, not only its last member.
+    let mut await_bodies: Vec<usize> = Vec::new();
     while i < bytes.len() {
         match bytes[i] {
             b'"' | b'\'' => {
@@ -1428,13 +1454,64 @@ fn java_declarations(text: &str) -> Vec<Declared> {
                         // keyword — no type is named `class`.
                         && !TYPE_KEYWORDS.contains(&type_name.as_str())
                     {
-                        out.push(Declared::new(word, type_name, position(text, i)));
+                        let d = Declared::new(word, type_name, position(text, i));
+                        // A parameter ends its pairing with `)`/`,`; its scope
+                        // is the method body's block, opened at the next `{`
+                        // (the `(` arm below notes which declaration awaits).
+                        // A local (before `=`/`;`) and a field (before `;`/`=`
+                        // at class depth) keep the shapes their terminators
+                        // give them below.
+                        if matches!(bytes.get(m), Some(b')' | b',')) {
+                            await_bodies.push(out.len());
+                        }
+                        out.push(d);
                     }
                 }
                 prev = Some(word.to_owned());
                 i = j;
             }
             b'.' => {
+                prev = None;
+                i += 1;
+            }
+            b'{' => {
+                let open = position(text, i);
+                // The parameter list's body brace: every declaration awaiting
+                // one takes this block as its scope (several parameters share
+                // it — the list's `,`s each join the same wait).
+                for idx in await_bodies.drain(..) {
+                    // The block's close is unknown yet; the matching `}` arm
+                    // back-fills every open block's end by its open line.
+                    out[idx] = out[idx].clone().in_block(open, Position::new(u32::MAX, 0));
+                }
+                depth += 1;
+                opens.push(open);
+                prev = None;
+                i += 1;
+            }
+            b'}' => {
+                // Back-fill: every declaration scoped to this block learns its
+                // close line. A block opened at depth d closes with this `}`;
+                // declarations record the open line, so match on it.
+                if let Some(&open) = opens.last() {
+                    let close = position(text, i);
+                    for d in out.iter_mut() {
+                        if let Some((o, e)) = d.block
+                            && o == open.line
+                            && e == u32::MAX
+                        {
+                            d.block = Some((o, close.line));
+                        }
+                    }
+                }
+                depth = depth.saturating_sub(1);
+                opens.pop();
+                prev = None;
+                i += 1;
+            }
+            b'(' | b'[' => {
+                // An argument list's `(` ends the `Type name` pair as surely as
+                // any joiner: `findById(1)` must not pair `1` with `findById`.
                 prev = None;
                 i += 1;
             }
@@ -1462,15 +1539,43 @@ fn java_declarations(text: &str) -> Vec<Declared> {
 /// a local — the colon decides), with the type's last dotted segment as its
 /// text (`userMapper: UserMapper`), and the type may close with `?` (nullable)
 /// or generics (`Mapper<User>` — the `>` stops the scan, which only needs the
-/// segment before any `<`).
+/// segment before any `<`). Braces are tracked like the Java scan's: a
+/// constructor parameter (inside the class's primary-construction `(...)`)
+/// and a property belong to the enclosing block; a `val`/`var` parameter of a
+/// function lives to that function's block's end.
 fn kotlin_declarations(text: &str) -> Vec<Declared> {
     let bytes = text.as_bytes();
-    let mut out = Vec::new();
+    let mut out: Vec<Declared> = Vec::new();
     let mut i = 0;
+    // Open blocks, by the line each opened on; a declaration inside any block
+    // is scoped to it. Kotlin's constructor parameters
+    // (`class S(private val userMapper: UserMapper)`) sit inside the class's
+    // braces in the common shape, so the enclosing block is the class body —
+    // the parameter's visibility then matches the property it doubles as.
+    let mut opens: Vec<Position> = Vec::new();
     while i < bytes.len() {
         match bytes[i] {
             b'"' | b'\'' => i = skip_string(bytes, i),
             b'/' if matches!(bytes.get(i + 1), Some(b'/' | b'*')) => i = skip_comment(bytes, i),
+            b'{' => {
+                opens.push(position(text, i));
+                i += 1;
+            }
+            b'}' => {
+                if let Some(&open) = opens.last() {
+                    let close = position(text, i);
+                    for d in out.iter_mut() {
+                        if let Some((o, e)) = d.block
+                            && o == open.line
+                            && e == u32::MAX
+                        {
+                            d.block = Some((o, close.line));
+                        }
+                    }
+                }
+                opens.pop();
+                i += 1;
+            }
             _ if bytes[i].is_ascii() && ident(bytes[i] as char) => {
                 let j = text[i..].char_indices().find(|&(_, c)| !ident(c)).map_or(text.len(), |(n, _)| i + n);
                 let mut k = j;
@@ -1503,7 +1608,13 @@ fn kotlin_declarations(text: &str) -> Vec<Declared> {
                         m += step;
                     }
                     if let Some((type_name, _, _)) = last_ident(&text[k + 1..type_end]) {
-                        out.push(Declared::new(name, &type_name, position(text, i)));
+                        let mut d = Declared::new(name, &type_name, position(text, i));
+                        // Inside any block the scope is that block; at the
+                        // file's top level (no block open) it is the file.
+                        if let Some(&open) = opens.last() {
+                            d = d.in_block(open, Position::new(u32::MAX, 0));
+                        }
+                        out.push(d);
                     }
                     i = type_end.max(j);
                 } else {
@@ -1526,20 +1637,21 @@ fn kotlin_declarations(text: &str) -> Vec<Declared> {
 }
 
 /// The declaration visible at a call site: among the file's same-named ones,
-/// the last declared **before** the call (a parameter or local of the
-/// surrounding method — scopes nest outward, so a later line sees the nearest
-/// earlier declaration), else the file's first — a call before the only
-/// declaration of its name cannot happen in legal code (a field is declared at
-/// the top, a method's calls come after its parameters), so the fallback only
-/// answers scans of broken or generated fragments, where any match beats none.
-/// Two methods' same-named parameters thus resolve independently — the first
-/// method's call never claims the second's type.
+/// the last declared **before** the call whose scope still holds — a field
+/// (`block: None`) is visible to the file's end (fields are read before any
+/// method body, so source order does not matter), a parameter or local
+/// (`block: Some((open, close))`) only to its block's close line. A call
+/// before the only declaration of its name cannot happen in legal code (a
+/// field is declared at the top, a method's calls come after its parameters),
+/// so the file's-first fallback only answers scans of broken or generated
+/// fragments, where any match beats none. Two methods' same-named parameters
+/// thus resolve independently — the first method's call never claims the
+/// second's type, and a parameter stops shadowing a field when its method
+/// ends.
 fn visible_declaration<'d>(decls: &'d [Declared], name: &str, at: Position) -> Option<&'d Declared> {
-    decls
-        .iter()
-        .rev()
-        .find(|d| d.name == name && d.at <= at)
-        .or_else(|| decls.iter().find(|d| d.name == name))
+    let visible =
+        |d: &&'d Declared| d.name == name && d.at <= at && d.block.is_none_or(|(_, close)| at.line <= close);
+    decls.iter().rev().find(visible).or_else(|| decls.iter().find(|d| d.name == name))
 }
 
 /// The receiver chain of a call whose method name starts at `end`: the `ident`
@@ -5126,6 +5238,55 @@ mod tests {
         // resolves — the fallback keeps any match better than none.
         let early = visible_declaration(&decls, "mapper", Position::new(0, 0));
         assert_eq!(early.map(|d| d.type_name.as_str()), Some("UserMapper"), "the first declaration falls back");
+    }
+
+    /// A parameter stops shadowing a field when its method ends: the field the
+    /// class declares is what a later method's call of the same receiver name
+    /// sees. The declaration lookup bounds a parameter's visibility by its
+    /// method body's close, so after `audits(AuditMapper mapper)` returns,
+    /// `users()`'s `mapper` is the `UserMapper` field again — on both the
+    /// provider path (line markers) and the index path (published keys).
+    #[test]
+    fn restores_a_field_after_a_shadowing_parameter_ends() {
+        const SVC: &str = "class Service {\n    private UserMapper mapper;\n    void audits(AuditMapper mapper) { mapper.findById(1); }\n    void users() { mapper.findById(2); }\n}\n";
+        // The scanner alone: the field has no block (file-wide), the
+        // parameter's block closes with its method body.
+        let decls = java_declarations(SVC);
+        let field = decls.iter().find(|d| d.type_name == "UserMapper" && d.block.is_none());
+        assert!(field.is_some(), "the field is file-wide: {decls:?}");
+        let param = decls.iter().find(|d| d.type_name == "AuditMapper");
+        assert_eq!(param.map(|d| d.block), Some(Some((2, 2))), "the parameter lives to its method body's close: {decls:?}");
+        // The call in `users()` (line 3) sees the field, not the dead
+        // parameter.
+        assert_eq!(
+            visible_declaration(&decls, "mapper", Position::new(3, 20)).map(|d| d.type_name.as_str()),
+            Some("UserMapper"),
+            "the field is visible again after the parameter's method ends"
+        );
+        // The provider path: `users()`'s call links to UserMapper.xml.
+        let host = MockHost::install();
+        host.add_file("src/main/java/com/acme/UserMapper.java", JAVA);
+        host.add_file("src/main/java/com/acme/AuditMapper.java", AUDIT_JAVA);
+        host.add_file("src/main/java/com/acme/Service.java", SVC);
+        add_mapper(&host, "src/main/resources/mapper/UserMapper.xml", XML);
+        add_mapper(&host, "src/main/resources/mapper/AuditMapper.xml", AUDIT_XML);
+        host.add_file("pom.xml", "<project/>");
+        let mut n = Navigator::default();
+        let svc = doc("/project/src/main/java/com/acme/Service.java", "java", SVC);
+        let markers = n.line_markers(&svc);
+        assert_eq!(
+            markers.iter().map(|m| m.tooltip.as_str()).collect::<Vec<_>>(),
+            ["Go to AuditMapper.xml: findById", "Go to UserMapper.xml: findById"],
+            "audits() names its parameter's mapper, users() the field's again: {markers:?}"
+        );
+        // The index path: the two sites publish different mappers' keys.
+        let edges = n.index(&indexed("/project/src/main/java/com/acme/Service.java", SVC));
+        let (_, refs, _) = keys(&edges);
+        assert_eq!(
+            refs.iter().filter(|k| k.starts_with("tstmt:")).map(|k| k.as_str()).collect::<Vec<_>>(),
+            ["tstmt:AuditMapper.findById#", "tstmt:UserMapper.findById#"],
+            "the background index scopes the same way: {refs:?}"
+        );
     }
 
     /// A Kotlin service calling a Kotlin mapper interface by type resolves
