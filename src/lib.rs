@@ -891,13 +891,15 @@ fn type_declarations(text: &str) -> Vec<Named> {
                 // A candidate keyword must start a word and end before a
                 // non-word char (so `classes` never matches `class`).
                 for kind in KINDS {
-                    let kw = kind.trim_start_matches('@');
                     if text[i..].starts_with(kind)
-                        && (i == 0 || !ident(bytes[i - 1] as char))
-                        && !text[i + kw.len()..].starts_with(|c: char| ident(c))
+                        // A non-ASCII byte before the keyword belongs to an
+                        // identifier char (Java identifiers are Unicode): no
+                        // keyword starts there.
+                        && (i == 0 || bytes[i - 1] >= 0x80 || !ident(bytes[i - 1] as char))
+                        && !text[i + kind.len()..].starts_with(|c: char| ident(c))
                     {
                         // The next name-like word is the type's name.
-                        let mut j = i + kw.len();
+                        let mut j = i + kind.len();
                         while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b'&') {
                             j += 1;
                         }
@@ -908,7 +910,13 @@ fn type_declarations(text: &str) -> Vec<Named> {
                         }
                     }
                 }
+                // Step to the next character, never into one: a single-byte
+                // step lands inside a multi-byte code point, where `text[i..]`
+                // would panic (a legal non-ASCII identifier in the file).
                 i += 1;
+                while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+                    i += 1;
+                }
             }
         }
     }
@@ -1015,7 +1023,18 @@ pub fn class_members(text: &str, of: &str) -> Vec<Named> {
                     _ => i = j,
                 }
             }
-            _ => i += 1,
+            _ => {
+                // Step to the next character, never into one: `ident(bytes[i]
+                // as char)` on a continuation byte (0x80..0xC0) is false and a
+                // single-byte step would land inside the code point, where
+                // `text[i..]` panics. A non-ASCII identifier run (`int 计数;`)
+                // skips whole chars, its `name =` shapes untouched (a
+                // continuation byte never reads as `=`/`(`/`;`).
+                i += 1;
+                while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+                    i += 1;
+                }
+            }
         }
     }
     out
@@ -1092,10 +1111,14 @@ fn find_matching_brace(bytes: &[u8], open: usize) -> usize {
             }
             _ => {}
         }
+        // Single-byte steps only land inside a code point when a multi-byte
+        // char holds `{`/`}` bytes — impossible: UTF-8 continuation bytes are
+        // always 0x80..0xC0, never ASCII.
         i += 1;
     }
     bytes.len()
 }
+
 
 /// The identifier of the first `return <ident>;` in `body`, with the id's
 /// start and end offsets in `body`. `None` when there is none (an abstract
@@ -1107,7 +1130,10 @@ fn returned_name(body: &str) -> Option<(usize, usize)> {
         let start = i + at + 7;
         let name: String = body[start..].chars().take_while(|c| ident(*c)).collect();
         if name.is_empty() {
-            i = start;
+            // Step a whole character: `start` may sit on a multi-byte code
+            // point (a non-ASCII identifier), where a single-byte step would
+            // put `body[i..]` inside it and panic.
+            i = start + body[start..].chars().next().map_or(0, char::len_utf8);
             continue;
         }
         let end = start + name.len();
@@ -1231,7 +1257,14 @@ pub fn parse_calls(text: &str, methods: &[String], classes: &[String]) -> Vec<Ca
                 }
                 i = j;
             }
-            _ => i += 1,
+            _ => {
+                // Step a whole character, never into one (the ident arm's
+                // `text[i..]` slice needs `i` on a char boundary).
+                i += 1;
+                while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+                    i += 1;
+                }
+            }
         }
     }
     out
@@ -1248,11 +1281,19 @@ pub struct CallSite {
 }
 
 /// A declaration of the same file: `Type name` (a field, a parameter or a
-/// local) or a Kotlin `name: Type`, with the type's text.
+/// local) or a Kotlin `name: Type`, with the type's text and the declaration's
+/// position (the name's start — the scope a call resolves in).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Declared {
     name: String,
     type_name: String,
+    at: Position,
+}
+
+impl Declared {
+    fn new(name: &str, type_name: &str, at: Position) -> Self {
+        Declared { name: name.to_owned(), type_name: type_name.to_owned(), at }
+    }
 }
 
 /// The typed call sites of a Java (or Kotlin) service: each `<receiver>.<method>(
@@ -1310,7 +1351,15 @@ pub fn parse_call_sites(text: &str) -> Vec<CallSite> {
                 }
                 i = j;
             }
-            _ => i += 1,
+            _ => {
+                // Step a whole character, never into one (the ident arm's
+                // `text[i..]` slices need `i` on a char boundary; the default
+                // arm's single-byte step would land inside a multi-byte char).
+                i += 1;
+                while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+                    i += 1;
+                }
+            }
         }
     }
     out
@@ -1379,7 +1428,7 @@ fn java_declarations(text: &str) -> Vec<Declared> {
                         // keyword — no type is named `class`.
                         && !TYPE_KEYWORDS.contains(&type_name.as_str())
                     {
-                        out.push(Declared { name: word.to_owned(), type_name: type_name.clone() });
+                        out.push(Declared::new(word, type_name, position(text, i)));
                     }
                 }
                 prev = Some(word.to_owned());
@@ -1390,8 +1439,17 @@ fn java_declarations(text: &str) -> Vec<Declared> {
                 i += 1;
             }
             _ => {
+                // Step a whole character, never into one: from a multi-byte
+                // code point a single byte step would split it. Whitespace
+                // keeps `prev` (the `Type name` pair spans it); any other
+                // byte — including the continuation bytes now skipped — is a
+                // joiner that breaks the pair.
                 i += 1;
-                if !bytes[i - 1].is_ascii_whitespace() {
+                let joined = bytes[i - 1].is_ascii_whitespace();
+                while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+                    i += 1;
+                }
+                if !joined {
                     prev = None;
                 }
             }
@@ -1427,27 +1485,61 @@ fn kotlin_declarations(text: &str) -> Vec<Declared> {
                     let name = &text[i..j];
                     let mut m = k + 1;
                     let mut type_end = m;
-                    while m < bytes.len()
-                        && (ident(bytes[m] as char) || bytes[m] == b'.' || bytes[m] == b'<' || bytes[m] == b'>' || bytes[m] == b'?' || bytes[m].is_ascii_whitespace())
-                        && bytes[m] != b'\n'
-                    {
-                        if !bytes[m].is_ascii_whitespace() {
-                            type_end = m + 1;
+                    while m < bytes.len() {
+                        // Whole chars only: a non-ASCII type name (`用户映射`)
+                        // must be stepped by its width, never by one byte.
+                        let Some(c) = text[m..].chars().next() else { break };
+                        if m + c.len_utf8() > bytes.len() || bytes[m] == b'\n' {
+                            break;
                         }
-                        m += 1;
+                        let step = c.len_utf8();
+                        let fits = c == '.' || c == '<' || c == '>' || c == '?' || c.is_whitespace() || ident(c);
+                        if !fits {
+                            break;
+                        }
+                        if !c.is_whitespace() {
+                            type_end = m + step;
+                        }
+                        m += step;
                     }
                     if let Some((type_name, _, _)) = last_ident(&text[k + 1..type_end]) {
-                        out.push(Declared { name: name.to_owned(), type_name });
+                        out.push(Declared::new(name, &type_name, position(text, i)));
                     }
                     i = type_end.max(j);
                 } else {
                     i = j;
                 }
             }
-            _ => i += 1,
+            _ => {
+                // Step a whole character: the type scan above accepts bytes
+                // 0x80..0xC0 (`ident(bytes[m] as char)` is false for them, but
+                // `type_end` may still land on one through a whitespace step),
+                // and a single-byte step from a non-ASCII char would split it.
+                i += 1;
+                while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+                    i += 1;
+                }
+            }
         }
     }
     out
+}
+
+/// The declaration visible at a call site: among the file's same-named ones,
+/// the last declared **before** the call (a parameter or local of the
+/// surrounding method — scopes nest outward, so a later line sees the nearest
+/// earlier declaration), else the file's first — a call before the only
+/// declaration of its name cannot happen in legal code (a field is declared at
+/// the top, a method's calls come after its parameters), so the fallback only
+/// answers scans of broken or generated fragments, where any match beats none.
+/// Two methods' same-named parameters thus resolve independently — the first
+/// method's call never claims the second's type.
+fn visible_declaration<'d>(decls: &'d [Declared], name: &str, at: Position) -> Option<&'d Declared> {
+    decls
+        .iter()
+        .rev()
+        .find(|d| d.name == name && d.at <= at)
+        .or_else(|| decls.iter().find(|d| d.name == name))
 }
 
 /// The receiver chain of a call whose method name starts at `end`: the `ident`
@@ -2404,11 +2496,12 @@ impl Navigator {
         let mut resolved: BTreeMap<String, Vec<(String, MapperXml)>> = BTreeMap::new();
         for site in parse_call_sites(&doc.text) {
             // The receiver's last segment is the declared name (`this.` and
-            // longer chains reduce; a plain name is itself).
+            // longer chains reduce; a plain name is itself). The declaration
+            // visible at the call — same-named parameters of different methods
+            // stay independent.
             let Some(declared) = site.receiver.rsplit('.').next() else { continue };
-            let Some(type_name) = decls.iter().find(|d| d.name == declared).map(|d| d.type_name.as_str()) else {
-                continue;
-            };
+            let Some(d) = visible_declaration(&decls, declared, site.range.start) else { continue };
+            let type_name = d.type_name.as_str();
             let xmls = match resolved.get(type_name) {
                 Some(xmls) => xmls.clone(),
                 None => {
@@ -3368,9 +3461,8 @@ impl Navigator {
         }
         for site in parse_call_sites(&doc.text) {
             let Some(declared) = site.receiver.rsplit('.').next() else { continue };
-            let Some(type_name) = decls.iter().find(|d| d.name == declared).map(|d| d.type_name.as_str()) else {
-                continue;
-            };
+            let Some(d) = visible_declaration(&decls, declared, site.range.start) else { continue };
+            let type_name = d.type_name.as_str();
             let simple = type_name.rsplit('.').next().unwrap_or(type_name);
             let key = format!("{TYPED_STMT_PREFIX}{}.{}#", simple, site.name);
             if key.len() <= MAX_KEY && site.range.end.line < lines {
@@ -3389,6 +3481,8 @@ mod tests {
 
     const JAVA: &str = "package com.acme;\n\nimport org.apache.ibatis.annotations.Param;\n\npublic interface UserMapper {\n    User findById(@Param(\"id\") long id);\n\n    int insert(User user);\n\n    default void helper() {}\n\n    List<User> search(String name, int limit);\n}\n";
     const XML: &str = "<?xml version=\"1.0\"?>\n<mapper namespace=\"com.acme.UserMapper\">\n  <select id=\"findById\" resultType=\"User\">\n    select * from users where id = #{id}\n  </select>\n  <insert id=\"insert\">\n    insert into users values (#{user})\n  </insert>\n  <select id=\"\">\n  </select>\n</mapper>\n";
+    const AUDIT_JAVA: &str = "package com.acme;\n\npublic interface AuditMapper {\n    Audit findById(@Param(\"id\") long id);\n}\n";
+    const AUDIT_XML: &str = "<?xml version=\"1.0\"?>\n<mapper namespace=\"com.acme.AuditMapper\">\n  <select id=\"findById\" resultType=\"Audit\">\n    select * from audits where id = #{id}\n  </select>\n</mapper>\n";
 
     #[test]
     fn parses_both_sides() {
@@ -4946,6 +5040,92 @@ mod tests {
         );
         let got: Vec<_> = decls.iter().map(|d| (d.name.as_str(), d.type_name.as_str())).collect();
         assert_eq!(got, [("userMapper", "UserMapper"), ("mapper", "UserMapper"), ("other", "Other")], "{got:?}");
+    }
+
+    /// Non-ASCII identifiers are legal Java/Kotlin and must not panic any
+    /// scanner: every byte-walking pass steps whole UTF-8 code points, so
+    /// `text[i..]` slices always start on a char boundary (the v0.7.2
+    /// regression — `class Foo { int 计数; }` aborted indexing).
+    #[test]
+    fn scans_files_with_non_ascii_identifiers() {
+        // The reviewer's exact fixture, through the public index entry point.
+        let java = "package demo;\nclass Foo { int 计数; }\n";
+        let mut n = Navigator::default();
+        let edges = n.index(&indexed("/project/src/main/java/demo/Foo.java", java));
+        let (defs, _, _) = keys(&edges);
+        assert!(
+            defs.iter().any(|k| k == "type:demo.Foo#" || k == "type:Foo#"),
+            "the class is indexed despite the non-ASCII field: {defs:?}"
+        );
+        // The same through the declaration/getter scanners and both call-site
+        // scans — every one meets the multi-byte identifier. `int 计数;` *is*
+        // a `Type name` pair (`int` the type) — the point is no panic, and the
+        // pair's harmless (no XML statement reads `tstmt:int.计数#`).
+        assert!(type_declarations(java).iter().any(|d| d.name == "Foo"));
+        assert_eq!(class_members(java, "Foo").len(), 1, "the field 计数 is a member");
+        let decls = java_declarations(java);
+        assert_eq!(decls.len(), 1, "`package demo;` pairs, `int 计数;` scans clean — no panic: {decls:?}");
+        assert_eq!(decls[0].name, "demo");
+        assert!(parse_call_sites(java).is_empty());
+        assert!(parse_calls(java, &["selectList".to_owned()], &[]).is_empty());
+        // A Unicode identifier inside a scanned body: the getter's `return`
+        // walk and the Kotlin type scan.
+        let getters = "class Foo { String getName() { return 名字; } String 名字; }\n";
+        let members: Vec<_> = class_members(getters, "Foo").into_iter().map(|m| m.name).collect();
+        assert_eq!(members, ["name", "名字"], "the getter names its property, the field keeps its name: {members:?}");
+        let kotlin = "class S(private val userMapper: 用户映射) {\n  fun q() {\n    userMapper.findById(1)\n  }\n}\n";
+        let decls = kotlin_declarations(kotlin);
+        let got: Vec<_> = decls.iter().map(|d| (d.name.as_str(), d.type_name.as_str())).collect();
+        assert_eq!(got, [("userMapper", "用户映射")], "the Kotlin type keeps its non-ASCII name: {got:?}");
+        assert!(parse_call_sites(kotlin).iter().any(|s| s.name == "findById"));
+    }
+
+    /// Two methods with a same-named mapper parameter resolve independently:
+    /// each call site's receiver names the declaration visible at it (the
+    /// nearest earlier one), not the file's first match (the v0.7.2
+    /// regression — `audits()`'s calls published the wrong mapper's keys).
+    #[test]
+    fn resolves_same_named_declarations_in_scope() {
+        let java = concat!(
+            "class Service {\n",
+            "  void users(UserMapper mapper) { mapper.findById(1); }\n",
+            "  void audits(AuditMapper mapper) { mapper.findById(2); }\n",
+            "}\n",
+        );
+        // `java_declarations` records where each declaration sits — on the
+        // declared *name* (`mapper`), the value the call's receiver matches.
+        let decls = java_declarations(java);
+        assert_eq!(decls[0].at, Position::new(1, 24), "the first parameter's position (the name)");
+        assert_eq!(decls[1].at, Position::new(2, 26), "the second parameter's position (the name)");
+        // The provider path: the two call sites link to their own XML.
+        let host = MockHost::install();
+        host.add_file("src/main/java/com/acme/UserMapper.java", JAVA);
+        host.add_file("src/main/java/com/acme/AuditMapper.java", AUDIT_JAVA);
+        host.add_file("src/main/java/com/acme/Service.java", java);
+        add_mapper(&host, "src/main/resources/mapper/UserMapper.xml", XML);
+        add_mapper(&host, "src/main/resources/mapper/AuditMapper.xml", AUDIT_XML);
+        host.add_file("pom.xml", "<project/>");
+        let mut n = Navigator::default();
+        let svc = doc("/project/src/main/java/com/acme/Service.java", "java", java);
+        let markers = n.line_markers(&svc);
+        assert_eq!(
+            markers.iter().map(|m| m.tooltip.as_str()).collect::<Vec<_>>(),
+            ["Go to UserMapper.xml: findById", "Go to AuditMapper.xml: findById"],
+            "each method's call names its own parameter's mapper: {markers:?}"
+        );
+        // The index path: the second method's site publishes AuditMapper's
+        // key, not UserMapper's.
+        let edges = n.index(&indexed("/project/src/main/java/com/acme/Service.java", java));
+        let (_, refs, _) = keys(&edges);
+        assert_eq!(
+            refs.iter().filter(|k| k.starts_with("tstmt:")).map(|k| k.as_str()).collect::<Vec<_>>(),
+            ["tstmt:AuditMapper.findById#", "tstmt:UserMapper.findById#"],
+            "the background index scopes the same way: {refs:?}"
+        );
+        // A call before the only declaration (a broken fragment's shape) still
+        // resolves — the fallback keeps any match better than none.
+        let early = visible_declaration(&decls, "mapper", Position::new(0, 0));
+        assert_eq!(early.map(|d| d.type_name.as_str()), Some("UserMapper"), "the first declaration falls back");
     }
 
     /// A Kotlin service calling a Kotlin mapper interface by type resolves

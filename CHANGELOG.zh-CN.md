@@ -3,6 +3,7 @@
 ## 0.7.2
 
 - **类型化调用跳转** — 普通类(Service)里的 `userMapper.findById(id)` 直接跳到 mapper XML 的 `<select id="findById">`:调用行有行号槽箭头,方法名支持 Go to Definition,不必绕道 `Mapper.java`。接收者的声明类型写在同一文件里(`private UserMapper userMapper;` —— 字段、构造器/`@Autowired` 参数或局部变量)即可;Java 与 Kotlin 的 Service 都支持。与 MybatisX 相同的体验,但不用离开 Service。
+- **扫描更健壮** — Java/Kotlin 扫描器(类型声明、类成员、类型化调用点及其声明)按完整 UTF-8 字符推进,合法的非 ASCII 标识符(`int 计数;`、`val mapper: 用户映射`)不再中断后台索引;接收者的声明按词法作用域解析——两个方法有同名 mapper 参数(`users(UserMapper mapper)` / `audits(AuditMapper mapper)`)时各自跳到自己的 mapper XML,而不是都跳到第一个。
 - **类型跳转** — 语句上的 `resultType`/`parameterType`、resultMap 上的 `type`、嵌套映射上的 `javaType`/`ofType` 可跳到 Java 类的声明,编辑器内与后台索引均生效。全限定名解析到确切的类;裸名(如 `resultType="User"`)匹配所有同名的类,与 MyBatis 别名的行为一致。JDK/运行时类(`java.util.HashMap`、`kotlin.*` 等)在项目里没有源码可跳,不产生链接——也不会占用后续项目类的查找配额。
 - **属性跳转** — `<id>`/`<result>`/`<association>`/`<collection>` 上的 `property="…"` 跳到外层 `type=`/`ofType=`/`parameterType` 所指类的字段或 getter;getter 归并到它返回的字段。
 - **嵌套语句调用** — `<association select="…">` / `<collection select="…">` 跳到所指语句:裸 id 在本命名空间内解析,带点的 id 解析到其他 mapper。
