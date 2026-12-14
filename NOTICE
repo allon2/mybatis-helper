@@ -1,0 +1,7 @@
+MyBatis Helper — a MyBatis framework plugin for OpenIDEA
+Copyright 2026 allon2 (https://github.com/allon2/mybatis-helper)
+
+This product includes software developed as part of the OpenIDEA project
+(https://github.com/l0ng-ai/openidea): the plugin is built against and
+redistributed with the OpenIDEA Plugin SDK (openidea-plugin, Apache-2.0,
+Copyright the OpenIDEA contributors), compiled into dist/plugin.wasm.

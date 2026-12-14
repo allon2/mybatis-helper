@@ -67,4 +67,8 @@ The full list is in the plugin's change notes.
 
 ## License
 
-Apache-2.0
+Copyright 2026 allon2. Licensed under [Apache-2.0](LICENSE); the full license
+text ships in the package (`LICENSE`) and applies to every distributed
+release archive. Built on the OpenIDEA Plugin SDK (openidea-plugin,
+Apache-2.0, © the OpenIDEA contributors), compiled into `dist/plugin.wasm`;
+see `NOTICE` for attribution.

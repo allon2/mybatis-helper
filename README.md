@@ -67,4 +67,4 @@ openidea-plugin link .
 
 ## 许可
 
-Apache-2.0
+Copyright 2026 allon2。基于 [Apache-2.0](LICENSE) 许可发布;完整许可文本随安装包(`LICENSE`)分发,适用于每个发布的安装包。基于 OpenIDEA Plugin SDK(openidea-plugin,Apache-2.0,© OpenIDEA 贡献者)构建,编译进 `dist/plugin.wasm`;署名见 `NOTICE`。
