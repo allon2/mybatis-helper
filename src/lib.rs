@@ -1322,6 +1322,12 @@ impl Declared {
 pub fn parse_call_sites(text: &str) -> Vec<CallSite> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
+    // The sites' line/column positions from one forward-walking `Positions`:
+    // sites are met in byte order, so each query only reads the gap since the
+    // last one. (The SDK's `position()` re-reads the text from the start on
+    // every call — per site that is quadratic, and a large service file burned
+    // its whole 5-billion-fuel call budget on it.)
+    let mut positions = Positions::new(text);
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -1354,7 +1360,7 @@ pub fn parse_call_sites(text: &str) -> Vec<CallSite> {
                         // *tail*, the real receiver. `this.` keeps its field
                         // (`this.userMapper` → `userMapper`).
                         if let Some(receiver) = receiver_chain(text, i) {
-                            let range = Range::new(position(text, i), position(text, j));
+                            let range = Range::new(positions.of(i), positions.of(j));
                             out.push(CallSite { receiver, name: word.to_owned(), range });
                         }
                     }
@@ -1407,6 +1413,11 @@ const TYPE_KEYWORDS: [&str; 4] = ["class", "interface", "enum", "record"];
 fn java_declarations(text: &str) -> Vec<Declared> {
     let bytes = text.as_bytes();
     let mut out: Vec<Declared> = Vec::new();
+    // Positions come from one forward-walking `Positions` (the SDK's
+    // `position()` re-reads the text from the start per call — quadratic on a
+    // file with many braces/declarations, and background indexing runs this on
+    // every Java file).
+    let mut positions = Positions::new(text);
     let mut i = 0;
     // The previous identifier run's text, when the gap to the current one is
     // whitespace only (a `.` or any other joiner resets it to `None`).
@@ -1422,6 +1433,10 @@ fn java_declarations(text: &str) -> Vec<Declared> {
     // after the parameter list's `)` (see the `(` arm below).
     let mut depth = 0usize;
     let mut opens: Vec<Position> = Vec::new();
+    // Per open block, the `out` indexes of the declarations scoped to it whose
+    // close line is still open — the `}` arm back-fills exactly these, so a
+    // file with many declarations costs one pass overall.
+    let mut open_blocks: Vec<Vec<usize>> = Vec::new();
     // For declarations just seen in a `(`-list (parameters): the indexes of
     // the entries whose scope's open brace is awaited — the method body's `{`
     // past the list's `)`. Every `,`/`)`-terminated pairing joins the wait, so
@@ -1454,7 +1469,7 @@ fn java_declarations(text: &str) -> Vec<Declared> {
                         // keyword — no type is named `class`.
                         && !TYPE_KEYWORDS.contains(&type_name.as_str())
                     {
-                        let mut d = Declared::new(word, type_name, position(text, i));
+                        let mut d = Declared::new(word, type_name, positions.of(i));
                         // A parameter ends its pairing with `)`/`,`; its scope
                         // is the method body's block, opened at the next `{`
                         // (the `(` arm below notes which declaration awaits).
@@ -1469,6 +1484,11 @@ fn java_declarations(text: &str) -> Vec<Declared> {
                             && let Some(&open) = opens.last()
                         {
                             d = d.in_block(open, Position::new(u32::MAX, 0));
+                            // The close is back-filled when the block closes:
+                            // this list is the block's, so the `}` arm scans
+                            // the block's own declarations only (it used to
+                            // sweep all of `out` per `}` — quadratic).
+                            open_blocks.last_mut().unwrap().push(out.len());
                         }
                         out.push(d);
                     }
@@ -1481,14 +1501,17 @@ fn java_declarations(text: &str) -> Vec<Declared> {
                 i += 1;
             }
             b'{' => {
-                let open = position(text, i);
+                let open = positions.of(i);
                 // The parameter list's body brace: every declaration awaiting
                 // one takes this block as its scope (several parameters share
                 // it — the list's `,`s each join the same wait).
+                open_blocks.push(Vec::new());
                 for idx in await_bodies.drain(..) {
                     // The block's close is unknown yet; the matching `}` arm
-                    // back-fills every open block's end by its open line.
+                    // back-fills the block's own declarations by their open
+                    // line.
                     out[idx] = out[idx].clone().in_block(open, Position::new(u32::MAX, 0));
+                    open_blocks.last_mut().unwrap().push(idx);
                 }
                 depth += 1;
                 opens.push(open);
@@ -1496,17 +1519,19 @@ fn java_declarations(text: &str) -> Vec<Declared> {
                 i += 1;
             }
             b'}' => {
-                // Back-fill: every declaration scoped to this block learns its
-                // close line. A block opened at depth d closes with this `}`;
-                // declarations record the open line, so match on it.
-                if let Some(&open) = opens.last() {
-                    let close = position(text, i);
-                    for d in out.iter_mut() {
-                        if let Some((o, e)) = d.block
+                // Back-fill: the declarations scoped to *this* block (opened at
+                // depth `depth`) learn their close line — the block's own
+                // list, not a sweep of every declaration ever collected.
+                if let Some(closed) = open_blocks.pop()
+                    && let Some(&open) = opens.last()
+                {
+                    let close = positions.of(i);
+                    for idx in closed {
+                        if let Some((o, e)) = out[idx].block
                             && o == open.line
                             && e == u32::MAX
                         {
-                            d.block = Some((o, close.line));
+                            out[idx].block = Some((o, close.line));
                         }
                     }
                 }
@@ -1552,6 +1577,9 @@ fn java_declarations(text: &str) -> Vec<Declared> {
 fn kotlin_declarations(text: &str) -> Vec<Declared> {
     let bytes = text.as_bytes();
     let mut out: Vec<Declared> = Vec::new();
+    // Positions from one forward-walking `Positions` (see `java_declarations`):
+    // the SDK's `position()` re-reads the text from the start per call.
+    let mut positions = Positions::new(text);
     let mut i = 0;
     // Open blocks, by the line each opened on; a declaration inside any block
     // is scoped to it. Kotlin's constructor parameters
@@ -1559,23 +1587,27 @@ fn kotlin_declarations(text: &str) -> Vec<Declared> {
     // braces in the common shape, so the enclosing block is the class body —
     // the parameter's visibility then matches the property it doubles as.
     let mut opens: Vec<Position> = Vec::new();
+    // Per open block, the `out` indexes of its still-open declarations — the
+    // `}` arm back-fills only these (never a sweep of all of `out`).
+    let mut open_blocks: Vec<Vec<usize>> = Vec::new();
     while i < bytes.len() {
         match bytes[i] {
             b'"' | b'\'' => i = skip_string(bytes, i),
             b'/' if matches!(bytes.get(i + 1), Some(b'/' | b'*')) => i = skip_comment(bytes, i),
             b'{' => {
-                opens.push(position(text, i));
+                opens.push(positions.of(i));
+                open_blocks.push(Vec::new());
                 i += 1;
             }
             b'}' => {
-                if let Some(&open) = opens.last() {
-                    let close = position(text, i);
-                    for d in out.iter_mut() {
-                        if let Some((o, e)) = d.block
+                if let (Some(closed), Some(&open)) = (open_blocks.pop(), opens.last()) {
+                    let close = positions.of(i);
+                    for idx in closed {
+                        if let Some((o, e)) = out[idx].block
                             && o == open.line
                             && e == u32::MAX
                         {
-                            d.block = Some((o, close.line));
+                            out[idx].block = Some((o, close.line));
                         }
                     }
                 }
@@ -1614,11 +1646,12 @@ fn kotlin_declarations(text: &str) -> Vec<Declared> {
                         m += step;
                     }
                     if let Some((type_name, _, _)) = last_ident(&text[k + 1..type_end]) {
-                        let mut d = Declared::new(name, &type_name, position(text, i));
+                        let mut d = Declared::new(name, &type_name, positions.of(i));
                         // Inside any block the scope is that block; at the
                         // file's top level (no block open) it is the file.
                         if let Some(&open) = opens.last() {
                             d = d.in_block(open, Position::new(u32::MAX, 0));
+                            open_blocks.last_mut().unwrap().push(out.len());
                         }
                         out.push(d);
                     }
@@ -2774,6 +2807,10 @@ impl Navigator {
         // (read and parse) that mapper dozens of times, outlasting the
         // editor call's deadline and making the IDE drop every marker.
         let mut resolved: BTreeMap<String, Vec<(String, MapperXml)>> = BTreeMap::new();
+        // The literals' positions from one forward walk (the calls come in
+        // byte order): `position()` re-reads the text from the start per call,
+        // quadratic on a class with many statement-call strings.
+        let mut positions = Positions::new(&doc.text);
         for call in parse_calls(&doc.text, &methods, &classes) {
             let (value, s, e) = call.statement;
             let Some((ns, id)) = value.rsplit_once('.') else { continue };
@@ -2789,7 +2826,7 @@ impl Navigator {
                 xml.statements.iter().find(|st| st.name == id).map(|st| (path, st))
             });
             let Some((path, target)) = hit else { continue };
-            let name = Named { name: id.to_owned(), range: Range::new(position(&doc.text, s), position(&doc.text, e)) };
+            let name = Named { name: id.to_owned(), range: Range::new(positions.of(s), positions.of(e)) };
             let file = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
             out.push((name, Location { path: path.clone(), range: target.range }, format!("{file}: {}", target.name)));
         }
@@ -3544,6 +3581,11 @@ impl Navigator {
     fn index_call_strings(&mut self, doc: &IndexedDocument, out: &mut Edges) {
         let lines = doc.text.lines().count() as u32;
         let (methods, classes) = self.load_call_methods();
+        // One forward-walking `Positions` for all the call strings (they come
+        // in byte order): the SDK's `position()` re-reads the text from the
+        // start per call — quadratic on a class with many calls, and this runs
+        // on every indexed .java/.kt file.
+        let mut positions = Positions::new(&doc.text);
         for call in parse_calls(&doc.text, &methods, &classes) {
             let (value, s, e) = call.statement;
             let Some((ns, id)) = value.rsplit_once('.') else { continue };
@@ -3551,7 +3593,7 @@ impl Navigator {
                 continue;
             }
             let key = format!("stmt:{ns}.{id}#");
-            let range = Range::new(position(&doc.text, s), position(&doc.text, e));
+            let range = Range::new(positions.of(s), positions.of(e));
             if key.len() <= MAX_KEY && range.end.line < lines {
                 out.references.push(IndexAnchor { key: key.clone(), range });
                 out.markers.push(IndexAnchor { key, range });

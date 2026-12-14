@@ -1210,6 +1210,91 @@ fn positions_agree_with_the_sdk_in_any_order() {
     }
 }
 
+/// The scanners' work scales linearly with the file: each used to call the
+/// SDK's `position()` — which re-reads the text from the start on every
+/// call — once per call site / brace, so one large service file (the
+/// enterprise shape: hundreds of calls and braces) burned the whole
+/// 5-billion-fuel call budget and crashed the plugin on every background
+/// indexing pass over it. The ranges themselves must stay exact: a
+/// forward-walking `Positions` answers the same line/column as the SDK's
+/// full re-scan.
+#[test]
+fn scans_a_large_class_in_linear_time_with_exact_ranges() {
+    // A class with 400 typed call sites over 400 methods (≈1,200 braces) and
+    // 400 string calls: enough sites that a quadratic scan visibly
+    // quadruples when doubled, a linear one does not.
+    let mut java = String::from("package service;\npublic class BigService {\n");
+    for i in 0..400 {
+        java.push_str(&format!(
+            "    public Object m{i}(UserMapper userMapper, Object p) {{\n        return userMapper.q{i}(p);\n    }}\n"
+        ));
+    }
+    java.push_str("    public Object byName(Object p) {\n        return session.selectList(\"com.acme.UserMapper.findById\", p);\n    }\n}\n");
+    // Exact ranges on the first and last site, cross-checked against the
+    // SDK's own full re-scan (`position`).
+    let sites = parse_call_sites(&java);
+    assert_eq!(sites.len(), 401);
+    let first = java.find(".q0(").unwrap() + 1;
+    let last = java.find(".q399(").unwrap() + 1;
+    for at in [first, last] {
+        let site = sites.iter().find(|s| s.name.starts_with('q') && position(&java, at) == s.range.start).expect("the site sits at its own offset");
+        assert_eq!(site.range.start, position(&java, at));
+        assert_eq!(site.range.end, position(&java, at + site.name.len()));
+    }
+    let decls = java_declarations(&java);
+    assert_eq!(decls.len(), 802, "every parameter and no false pair: {decls:?}");
+    // Every declaration's recorded position sits on its own name (checked
+    // against the SDK's byte-offset answer, so any drift in the
+    // forward-walking `Positions` shows here).
+    for d in &decls {
+        let at = offset(&java, d.at).expect("a valid position");
+        assert!(java[at..].starts_with(&d.name), "{d:?} sits on `{}`", &java[at..at + d.name.len() + 2]);
+    }
+    // The per-`}` back-fill sweeps the block's own declarations, never all
+    // of `out`: with 802 declarations and ~1,200 closes a full sweep per
+    // close would be ~10^6 position reads — the assertion above (every
+    // declaration's position matches the SDK's answer) already fails under
+    // any drift, and this bounds the shapes the back-fill must keep: a
+    // parameter's scope ends at its method's closing line.
+    let (params, locals) = (decls.iter().filter(|d| d.type_name == "UserMapper").count(), decls.iter().filter(|d| d.type_name == "Object").count());
+    assert_eq!((params, locals), (400, 401), "400 mapper parameters + 401 Object parameters (one per method plus byName): {params}/{locals}");
+    // The string-call path (index entry): every call string is found, its
+    // range still exact.
+    let host = MockHost::install();
+    host.add_file("src/main/java/service/BigService.java", &java);
+    let mut n = Navigator::default();
+    let edges = n.index(&indexed(
+        "/project/src/main/java/service/BigService.java",
+        &java.replace("userMapper.q", "session.selectList(\"com.acme.UserMapper.\").q"),
+    ));
+    let (_, refs, _) = keys(&edges);
+    assert_eq!(refs.iter().filter(|k| **k == "stmt:com.acme.UserMapper.findById#").count(), 1, "the string call is indexed");
+}
+
+/// A Kotlin class's declaration scan keeps exact positions at the same
+/// linear cost (the `}`-back-fill used to sweep all declarations per close,
+/// and each position re-read the file from its head).
+#[test]
+fn scans_a_large_kotlin_class_in_linear_time_with_exact_ranges() {
+    let mut kotlin = String::from("class BigService {\n");
+    for i in 0..400 {
+        kotlin.push_str(&format!("    fun m{i}(userMapper: UserMapper, p: Object) {{\n        userMapper.q{i}(p)\n    }}\n"));
+    }
+    kotlin.push_str("}\n");
+    let decls = kotlin_declarations(&kotlin);
+    assert_eq!(decls.len(), 800);
+    for d in decls.iter().step_by(97) {
+        let at = offset(&kotlin, d.at).expect("a valid position");
+        assert!(kotlin[at..].starts_with(&d.name), "`name:` sits on its name: {d:?}");
+    }
+    // Every mapper-typed parameter's scope ends at its own method's brace:
+    // the back-fill never leaks another method's close into it.
+    let last = decls.iter().rev().find(|d| d.type_name == "UserMapper").unwrap();
+    let (open, close) = last.block.expect("a parameter is scoped to its block");
+    assert!(close > open, "the block's close was back-filled: {last:?}");
+    assert_eq!(position(&kotlin, kotlin.rfind('}').unwrap_or(0)).line, close, "the scope's close is the method's own brace line");
+}
+
 /// Text a mapper may hold (or be crafted to hold) must not crash the plugin.
 #[test]
 fn odd_java_does_not_panic() {

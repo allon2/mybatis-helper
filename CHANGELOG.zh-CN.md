@@ -1,5 +1,9 @@
 # 更新日志
 
+## 0.7.3
+
+- **大文件不再触发崩溃** — 此前后台索引遇到一个较大的 Service 类就会以 *"exceeded its CPU budget (5000000000 fuel per call)"* 崩溃,重启后在同一个文件上再次崩溃。根因是平方复杂度:5 个扫描器把每个匹配的偏移转为行号/列号时都从头重扫整个文件(SDK 的 `position()` 单次 O(n)),声明扫描器还在每个 `}` 处回扫全部已收集声明来补块结束行。现在每次扫描只正向走一遍文件(用插件自带的增量转换器),每个 `}` 只回填自己块作用域内的声明——整体单遍线性;范围与之前逐字节一致(新增测试在 400 方法的类上与 SDK 的答案逐一比对)。
+
 ## 0.7.2
 
 - **类型化调用跳转** — 普通类(Service)里的 `userMapper.findById(id)` 直接跳到 mapper XML 的 `<select id="findById">`:调用行有行号槽箭头,方法名支持 Go to Definition,不必绕道 `Mapper.java`。接收者的声明类型写在同一文件里(`private UserMapper userMapper;` —— 字段、构造器/`@Autowired` 参数或局部变量)即可;Java 与 Kotlin 的 Service 都支持。与 MybatisX 相同的体验,但不用离开 Service。

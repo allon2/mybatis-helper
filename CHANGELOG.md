@@ -1,5 +1,9 @@
 # What's New
 
+## 0.7.3
+
+- **Large files no longer crash the plugin** — background indexing over a large service class used to die with *"exceeded its CPU budget (5000000000 fuel per call)"*, then restart and crash again on the same file. The cause was quadratic work: five scanners converted every match's offset to a line/column by rescanning the file from the start each time (the SDK's `position()` is O(n) per call), and the declaration scanners re-swept every collected declaration on every `}` to back-fill block close-lines. Each scan now walks the file once (the plugin's own incremental converter), and each `}` back-fills only the declarations scoped to its own block — one linear pass overall, with ranges byte-identical to before (guarded by tests that check them against the SDK's answers on a 400-method class).
+
 ## 0.7.2
 
 - **Typed call navigation** — `userMapper.findById(id)` in an ordinary class (a service) jumps straight to the `<select id="findById">` in the mapper XML: a gutter arrow on the call line and Go to Definition on the method name, no detour through `Mapper.java`. The receiver's declared type in the same file (`private UserMapper userMapper;` — field, constructor/`@Autowired` parameter or local) names the interface; Java and Kotlin services both work. Like MybatisX, but without leaving the service.
