@@ -20,11 +20,12 @@ use openidea_plugin::providers::{CompletionItem, CompletionKind, Document, LineM
 use openidea_plugin::search::{SearchItem, SearchPage, SearchProvider, SearchTarget};
 use openidea_plugin::text::{offset, position};
 use openidea_plugin::{
-    Context, Error, Event, EventKind, Invocation, Location, Plugin, Position, Project, Range, TextQuery,
-    host, register_plugin,
+    Context, Error, Event, EventKind, Invocation, Location, NotificationLevel, Plugin, Position, Project, Range,
+    TextQuery, host, register_plugin,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 mod kotlin;
@@ -64,6 +65,26 @@ const MAX_TYPES: usize = 16;
 const JDK_PACKAGES: [&str; 10] = [
     "java.", "javax.", "jdk.", "sun.", "com.sun.", "org.w3c.", "org.xml.", "org.ietf.", "org.omg.", "kotlin.",
 ];
+
+/// The runtime types a service's everyday locals and fields are declared as:
+/// collections, primitives' boxes, strings, dates and friends. A typed call
+/// site on one (`map.get(k)`, `list.add(x)`, `user.getName()` on a
+/// `LoginUser`…) can only be a same-file method or another library's API —
+/// never a mapper interface's statement — so the background index publishes
+/// nothing for it: its `tstmt:` key would be defined by nobody, and the dead
+/// anchors pushed whole projects past the host's association budget (see
+/// [`Navigator::index_call_sites`]). Not exhaustive — an arbitrary POJO still
+/// publishes — but these cover the bulk of the volume. Kept in sync with the
+/// shapes `java_declarations` pairs; a same-named project type (`com.acme.Map`
+/// with methods) is a mapper the way the graph sees it either way, and its
+/// XML defines the key — publishing is then correct, and this list would
+/// wrongly hide it; a class named like one of these is rare past reason.
+const RUNTIME_TYPES: [&str; 40] = [
+    "Object", "String", "StringBuilder", "StringBuffer", "CharSequence", "Character", "Boolean", "Byte", "Short",
+    "Integer", "Long", "Float", "Double", "Number", "Math", "Class", "System", "Thread", "Runnable", "Exception",
+    "RuntimeException", "Throwable", "Error", "Iterable", "Comparable", "Optional", "Stream", "Date", "Calendar",
+    "BigDecimal", "BigInteger", "Collection", "List", "Set", "Map", "Queue", "Deque", "Iterator", "Entry", "Arrays",
+];
 const STATEMENTS: [&str; 4] = ["select", "insert", "update", "delete"];
 
 /// The index-key prefix of a statement call by method name on a receiver whose
@@ -75,6 +96,18 @@ const STATEMENTS: [&str; 4] = ["select", "insert", "update", "delete"];
 /// full `stmt:` key instead. The `t` distinguishes them from the string-call
 /// keys a class may also publish for the same statement.
 const TYPED_STMT_PREFIX: &str = "tstmt:";
+
+/// The index-key prefix of the XML-only statement definition a method's
+/// gutter arrow resolves: `xstmt:{Namespace}.{id}` is defined by the mapper
+/// XML alone, while the `stmt:` key is defined by the XML *and* every
+/// same-named interface method. A method's arrow spells `xstmt:`, so its
+/// targets are statements only — overloaded methods share their name and
+/// with it the `stmt:` key, and would otherwise become each other's only
+/// targets when no XML defines the id (an interface that is no mapper drew
+/// arrows onto its own overloads). The XML side publishes no marker under
+/// this key: the statement's own arrow is the `stmt:` one, whose targets
+/// are the methods.
+const XML_STMT_PREFIX: &str = "xstmt:";
 
 /// Typed call sites one editor call may resolve from scratch (each may look up
 /// the receiver's type file, read and parse it). Like [`MAX_CALL_LOOKUPS`] but
@@ -936,6 +969,16 @@ pub fn class_members(text: &str, of: &str) -> Vec<Named> {
     let Some(decl) = type_declarations(text).into_iter().find(|d| d.name == of) else {
         return Vec::new();
     };
+    class_members_of(text, &decl)
+}
+
+/// The members of the type whose declaration `decl` is (one of
+/// [`type_declarations`]' output): the body-walk half of [`class_members`],
+/// split out so a caller that already holds every declaration —
+/// `index_java`, which publishes each type's members — scans the text once
+/// instead of once per type (a generated Example class holding inner types
+/// re-ran the whole-text declaration scan per inner type).
+fn class_members_of(text: &str, decl: &Named) -> Vec<Named> {
     let bytes = text.as_bytes();
     // The class body starts at the first `{` past the name (generics and
     // `extends`/`implements` clauses come before it; a `class` matched inside
@@ -1682,15 +1725,43 @@ fn kotlin_declarations(text: &str) -> Vec<Declared> {
 /// (`block: Some((open, close))`) only to its block's close line. A call
 /// before the only declaration of its name cannot happen in legal code (a
 /// field is declared at the top, a method's calls come after its parameters),
-/// so the file's-first fallback only answers scans of broken or generated
+/// so the list's-first fallback only answers scans of broken or generated
 /// fragments, where any match beats none. Two methods' same-named parameters
 /// thus resolve independently — the first method's call never claims the
 /// second's type, and a parameter stops shadowing a field when its method
-/// ends.
-fn visible_declaration<'d>(decls: &'d [Declared], name: &str, at: Position) -> Option<&'d Declared> {
-    let visible =
-        |d: &&'d Declared| d.name == name && d.at <= at && d.block.is_none_or(|(_, close)| at.line <= close);
-    decls.iter().rev().find(visible).or_else(|| decls.iter().find(|d| d.name == name))
+/// ends. The list holds one name's declarations in source order (see
+/// [`DeclarationsByName`]), so the fallback is the list's first.
+fn visible_declaration<'d>(decls: &[&'d Declared], name: &str, at: Position) -> Option<&'d Declared> {
+    let visible = |d: &&&Declared| {
+        d.name == name && d.at <= at && d.block.is_none_or(|(_, close)| at.line <= close)
+    };
+    decls.iter().rev().find(visible).copied().or_else(|| decls.first().copied())
+}
+
+/// The declarations of one file grouped by name: [`visible_declaration`] per
+/// call site scans *every* declaration otherwise, and a generated service
+/// (a hundred locals named `map` over a hundred call sites) pays a
+/// declarations × sites sweep. The per-name lists keep source order, so the
+/// same last-before-call rule answers from the (short) same-name list.
+#[derive(Default)]
+struct DeclarationsByName<'d> {
+    by_name: BTreeMap<&'d str, Vec<&'d Declared>>,
+}
+
+impl<'d> DeclarationsByName<'d> {
+    fn new(decls: &'d [Declared]) -> Self {
+        let mut by_name: BTreeMap<&'d str, Vec<&'d Declared>> = BTreeMap::new();
+        for d in decls {
+            by_name.entry(d.name.as_str()).or_default().push(d);
+        }
+        DeclarationsByName { by_name }
+    }
+
+    /// [`visible_declaration`] over the name's own list only.
+    fn visible(&self, name: &str, at: Position) -> Option<&'d Declared> {
+        let list = self.by_name.get(name)?;
+        visible_declaration(list, name, at)
+    }
 }
 
 /// The receiver chain of a call whose method name starts at `end`: the `ident`
@@ -1792,14 +1863,23 @@ fn is_under(path: &str, root: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || root.ends_with(['/', '\\']) || rest.starts_with(['/', '\\']))
 }
 
+/// One namespace's XMLs as looked up: `(path, parse)` pairs. Shared behind an
+/// `Rc` (a namespace may hold several files, each hundreds of owned strings)
+/// so the statement-call and call-site paths, which answer the same lookup per
+/// call site, search the one parsed copy by reference instead of cloning it
+/// per site.
+type Xmls = Vec<(String, Rc<MapperXml>)>;
+
 /// A parsed mapper XML and the fingerprint of the text it was parsed from:
 /// the file is re-parsed only when its text changed (an edited file), so a
-/// file calling a mapper many times parses it once.
+/// file calling a mapper many times parses it once. The parse sits behind an
+/// `Rc`: a `read_cached` hit used to clone the whole `MapperXml` — hundreds
+/// of owned strings — on every answer.
 #[derive(Clone, Debug)]
 struct CachedXml {
     /// The text's length and hash.
     fingerprint: (usize, u64),
-    xml: MapperXml,
+    xml: Rc<MapperXml>,
 }
 
 /// Fingerprint of a text: its length and an FNV-1a hash of its bytes. Two
@@ -1845,13 +1925,22 @@ pub struct Navigator {
     parsed: BTreeMap<String, CachedXml>,
     /// Other mappers looked up for the file being linked (see [`MAX_OTHER_MAPPERS`]).
     other_mappers: BTreeSet<String>,
-    /// Java types looked up for the file being linked (see [`MAX_TYPES`]).
-    types: BTreeSet<String>,
+    /// Java types looked up for the file being linked, name → where it
+    /// resolved (or that it did not): one fresh lookup per distinct name per
+    /// editor call, the repeats answered from here. A mapper XML repeats a
+    /// type across its statements (`resultType=`/`parameterType=` of the same
+    /// PO a dozen times), and a fresh lookup is a project glob plus a whole
+    /// file read — the repeats used to re-run it per mention. Capped at
+    /// [`MAX_TYPES`] fresh entries (misses included: they are the expensive
+    /// ones, a whole-project search); cleared where the editor call starts.
+    type_cache: BTreeMap<String, Option<(String, Range)>>,
     /// Java classes whose members were read for the file being linked, with
     /// their file and member lists: one file read serves all the properties
     /// of one resultMap (`<id>` + a dozen `<result>`s), and the map is
-    /// dropped when the next editor call starts.
-    members: BTreeMap<String, (String, Vec<Named>)>,
+    /// dropped when the next editor call starts. The lists sit behind an
+    /// `Rc` (a generated PO's hundred members are shared, never cloned per
+    /// property — see [`Navigator::member_for`]).
+    members: BTreeMap<String, (String, Rc<Vec<Named>>)>,
     /// The user's call methods (the `callMethods` setting), `None` until the
     /// first read; `load_call_methods` fills it, `handle_events` clears it.
     call_methods: Option<Vec<String>>,
@@ -1976,7 +2065,7 @@ impl Navigator {
     /// later files resolve too. The search reads the project's XML files and
     /// can outlast an editor call's deadline in a large project, so it is the
     /// last resort, and only a miss is looked up again after [`INDEX_TTL`].
-    fn xml_for(&mut self, project: &Project, namespace: &str) -> Vec<(String, MapperXml)> {
+    fn xml_for(&mut self, project: &Project, namespace: &str) -> Xmls {
         self.xml_for_bounded(project, namespace, false)
     }
 
@@ -1985,23 +2074,25 @@ impl Navigator {
     /// stale), but it is parsed only when it changed since the last read:
     /// parsing a mapper XML costs milliseconds, and a class calling one
     /// mapper dozens of times would spend the editor call's whole budget on
-    /// it (the IDE then drops every marker of the file).
+    /// it (the IDE then drops every marker of the file). The parse is shared
+    /// ([`Rc`]): a hit used to clone the whole `MapperXml` per answer, and
+    /// the statement-call path answers per call site.
     ///
     /// The cache is a separate argument, not `self`, so a caller may hold the
     /// background task's handle while reading.
-    fn read_cached(cache: &mut BTreeMap<String, CachedXml>, project: &Project, path: &str) -> Option<MapperXml> {
+    fn read_cached(cache: &mut BTreeMap<String, CachedXml>, project: &Project, path: &str) -> Option<Rc<MapperXml>> {
         let text = project.read_file(path).ok()?;
         let fingerprint = fingerprint(&text);
         let xml = match cache.get(path) {
-            Some(cached) if cached.fingerprint == fingerprint => cached.xml.clone(),
+            Some(cached) if cached.fingerprint == fingerprint => Rc::clone(&cached.xml),
             _ => {
-                let xml = parse_xml(&text);
+                let xml = Rc::new(parse_xml(&text));
                 if cache.len() >= MAX_PARSED {
                     // A long session in many projects: drop the lot rather
                     // than grow without bound (the next read parses again).
                     cache.clear();
                 }
-                cache.insert(path.to_owned(), CachedXml { fingerprint, xml: xml.clone() });
+                cache.insert(path.to_owned(), CachedXml { fingerprint, xml: Rc::clone(&xml) });
                 xml
             }
         };
@@ -2043,7 +2134,7 @@ impl Navigator {
     /// many unknown namespaces cannot run the call out of its deadline. The
     /// XML-side lookups (`links`/`anchor_target`) are already capped by
     /// [`MAX_OTHER_MAPPERS`] and pass `false`.
-    fn xml_for_bounded(&mut self, project: &Project, namespace: &str, budgeted: bool) -> Vec<(String, MapperXml)> {
+    fn xml_for_bounded(&mut self, project: &Project, namespace: &str, budgeted: bool) -> Xmls {
         let Ok(root) = project.root() else { return Vec::new() };
         // The indexed entry, copied out: the index is borrowed only for the
         // lookup, not while the XMLs are read.
@@ -2054,7 +2145,7 @@ impl Navigator {
             .map(|(at, paths)| (at.elapsed(), paths.clone()));
         match indexed {
             Some((_, Some(paths))) => {
-                let mut hits = Vec::new();
+                let mut hits: Xmls = Vec::new();
                 for path in &paths {
                     if let Some(xml) = Self::read_cached(&mut self.parsed, project, path)
                         && Self::declares(&xml, namespace)
@@ -2103,8 +2194,8 @@ impl Navigator {
         // Every candidate declaring the namespace is kept: a namespace may be
         // split over several files (`mapper/` + `mapper/extend/`), and
         // statements of the later ones resolve only if all are read.
-        let mut hit: Vec<(String, MapperXml)> = Vec::new();
-        let proven = |path: &str, hit: &mut Vec<(String, MapperXml)>, parsed: &mut BTreeMap<String, CachedXml>| {
+        let mut hit: Xmls = Vec::new();
+        let proven = |path: &str, hit: &mut Xmls, parsed: &mut BTreeMap<String, CachedXml>| {
             if let Some(xml) = Self::read_cached(parsed, project, path)
                 && Self::declares(&xml, namespace)
             {
@@ -2168,7 +2259,7 @@ impl Navigator {
         root: &str,
         namespace: &str,
         project: &Project,
-    ) -> Vec<(String, MapperXml)> {
+    ) -> Xmls {
         // The sweep runs under the task `xml_for_bounded` began for this
         // call's fresh lookup (a task begun here is just as good — either way
         // this call runs under the background budget).
@@ -2205,7 +2296,7 @@ impl Navigator {
             String::new()
         };
         let query = namespace_query(namespace);
-        let mut answer: Vec<(String, MapperXml)> = Vec::new();
+        let mut answer: Xmls = Vec::new();
         let mut swept = 0u32;
         for other_root in &roots {
             if task.is_cancelled() {
@@ -2216,7 +2307,7 @@ impl Navigator {
             else {
                 continue;
             };
-            let mut hits: Vec<(String, MapperXml)> = Vec::new();
+            let mut hits: Xmls = Vec::new();
             if !named.is_empty() {
                 for p in other.find_files(&named, MAX_MAPPERS).unwrap_or_default() {
                     // The caller's project reads the sibling module's file
@@ -2409,9 +2500,11 @@ impl Navigator {
     /// fully qualified name is found at `**/com/acme/User.java`; a bare name
     /// (a `typeAlias` or an unqualified class in the same package) is searched
     /// as `**/User.java` and proven by reading the file (several unrelated
-    /// packages may hold a `User`). The `types` cache bounds a file naming
-    /// many types: [`MAX_TYPES`] fresh lookups per editor call, the rest miss
-    /// (each lookup is a project search).
+    /// packages may hold a `User`). Each distinct name is looked up once per
+    /// editor call (`type_cache`), the repeats answered from there — the same
+    /// PO named a dozen times in one XML globbed once, not per mention.
+    /// Capped at [`MAX_TYPES`] entries (misses included: they cost the most —
+    /// a whole-project search — and a type stays absent for the whole call).
     fn type_for(&mut self, project: &Project, name: &str) -> Option<(String, Range)> {
         // A Java name only: anything else would be read as a glob.
         let name = name.trim();
@@ -2424,54 +2517,67 @@ impl Navigator {
         if name.contains('.') && JDK_PACKAGES.iter().any(|p| name.starts_with(p)) {
             return None;
         }
+        // The repeats of this editor call: answered without a glob. The cache
+        // holds misses too (`None`) — they cost the most and stay absent.
+        if self.type_cache.len() >= MAX_TYPES {
+            self.type_cache.clear();
+        }
+        if let Some(hit) = self.type_cache.get(name) {
+            return hit.clone();
+        }
         let simple = name.rsplit('.').next().unwrap_or(name);
         let verify = |text: &str, path: &str| -> Option<(String, Range)> {
             let decl = type_declaration(text, simple)?;
             Some((path.to_owned(), decl))
         };
         let mut paths = Vec::new();
-        if name.chars().all(|c| ident(c) || c == '.') && name.contains('.') {
+        if name.contains('.') {
             let rel = format!("**/{}.java", name.replace('.', "/"));
             paths.extend(project.find_files(&rel, 1).unwrap_or_default());
         }
         if paths.is_empty() {
             // A bare name, or an FQN whose file is not where the package says:
             // search the project for files named like the class.
-            if self.types.len() >= MAX_TYPES {
-                return None;
-            }
-            self.types.insert(name.to_owned());
             paths.extend(project.find_files(&format!("**/{simple}.java"), MAX_MAPPERS).unwrap_or_default());
         }
         // Read each candidate until one really declares the type (a bare name
         // may match several unrelated classes; the first to declare it wins).
+        let mut found = None;
         for path in paths {
             if let Ok(text) = project.read_file(&path)
                 && let Some(decl) = verify(&text, &path)
             {
-                return Some(decl);
+                found = Some(decl);
+                break;
             }
         }
-        None
+        self.type_cache.insert(name.to_owned(), found.clone());
+        found
     }
 
     /// Where the property `name` of the Java type `owner` is declared: its
     /// field or getter in the type's file (see [`type_for`] for how the file
     /// is found). The members of one class are read once per editor call
     /// (`members`), so a resultMap with a dozen properties reads its class
-    /// once.
+    /// once. The lists live behind an `Rc` and are searched in place: a
+    /// generated PO class holds a hundred members, and cloning the list per
+    /// property (a hundred clones of a hundred owned strings for one
+    /// resultMap) used to be the editor call's whole budget.
     fn member_for(&mut self, project: &Project, owner: &str, name: &str) -> Option<Location> {
-        let (path, members) = if let Some((path, members)) = self.members.get(owner) {
-            (path.clone(), members.clone())
-        } else {
-            if self.members.len() >= MAX_TYPES {
-                return None;
+        let cached = self.members.get(owner).cloned();
+        let (path, members) = match cached {
+            Some(hit) => hit,
+            None => {
+                if self.members.len() >= MAX_TYPES {
+                    return None;
+                }
+                let (path, _) = self.type_for(project, owner)?;
+                let text = project.read_file(&path).ok()?;
+                let members = Rc::new(class_members(&text, owner.rsplit('.').next().unwrap_or(owner)));
+                let hit = (path.clone(), Rc::clone(&members));
+                self.members.insert(owner.to_owned(), hit);
+                (path, members)
             }
-            let (path, _) = self.type_for(project, owner)?;
-            let text = project.read_file(&path).ok()?;
-            let members = class_members(&text, owner.rsplit('.').next().unwrap_or(owner));
-            self.members.insert(owner.to_owned(), (path.clone(), members.clone()));
-            (path, members)
         };
         let hit = members.iter().find(|m| m.name == name)?;
         Some(Location { path, range: hit.range })
@@ -2563,9 +2669,10 @@ impl Navigator {
                 }
             }
             // `resultType=` / `type=` / `ofType=` / `javaType=` → the Java
-            // class. Each fresh lookup is a project search (see `type_for`),
-            // so a mapper naming many unknown types resolves the first few.
-            self.types.clear();
+            // class. Each *distinct* name is a fresh lookup (a project search,
+            // see `type_for`), so a mapper naming many unknown types resolves
+            // the first few; repeats of one name answer from the cache.
+            self.type_cache.clear();
             self.members.clear();
             for t in &xml.type_refs {
                 if let Some((path, decl)) = self.type_for(&project, &t.name) {
@@ -2644,17 +2751,18 @@ impl Navigator {
             _ => return Vec::new(),
         };
         let mut out = Vec::new();
-        let mut resolved: BTreeMap<String, Vec<(String, MapperXml)>> = BTreeMap::new();
+        let grouped = DeclarationsByName::new(&decls);
+        let mut resolved: BTreeMap<String, Rc<Xmls>> = BTreeMap::new();
         for site in parse_call_sites(&doc.text) {
             // The receiver's last segment is the declared name (`this.` and
             // longer chains reduce; a plain name is itself). The declaration
             // visible at the call — same-named parameters of different methods
             // stay independent.
             let Some(declared) = site.receiver.rsplit('.').next() else { continue };
-            let Some(d) = visible_declaration(&decls, declared, site.range.start) else { continue };
+            let Some(d) = grouped.visible(declared, site.range.start) else { continue };
             let type_name = d.type_name.as_str();
             let xmls = match resolved.get(type_name) {
-                Some(xmls) => xmls.clone(),
+                Some(xmls) => Rc::clone(xmls),
                 None => {
                     // The type must be a mapper interface in this project —
                     // found like the XML side finds one (by package path,
@@ -2685,8 +2793,8 @@ impl Navigator {
                     if mapper.methods.is_empty() {
                         continue;
                     }
-                    let xmls = self.xml_for_bounded(project, &ns, true);
-                    resolved.insert(type_name.to_owned(), xmls.clone());
+                    let xmls: Rc<Xmls> = Rc::new(self.xml_for_bounded(project, &ns, true));
+                    resolved.insert(type_name.to_owned(), Rc::clone(&xmls));
                     xmls
                 }
             };
@@ -2805,8 +2913,11 @@ impl Navigator {
         // Each namespace is resolved once per call, not once per call site:
         // a class calling one mapper dozens of times would otherwise resolve
         // (read and parse) that mapper dozens of times, outlasting the
-        // editor call's deadline and making the IDE drop every marker.
-        let mut resolved: BTreeMap<String, Vec<(String, MapperXml)>> = BTreeMap::new();
+        // editor call's deadline and making the IDE drop every marker. The
+        // parsed XMLs are shared (`Rc`): they used to be cloned per call
+        // site — a class with a hundred calls cloned a namespace's whole
+        // parse a hundred times.
+        let mut resolved: BTreeMap<String, Rc<Xmls>> = BTreeMap::new();
         // The literals' positions from one forward walk (the calls come in
         // byte order): `position()` re-reads the text from the start per call,
         // quadratic on a class with many statement-call strings.
@@ -2815,10 +2926,10 @@ impl Navigator {
             let (value, s, e) = call.statement;
             let Some((ns, id)) = value.rsplit_once('.') else { continue };
             let entry = match resolved.get(ns) {
-                Some(entry) => entry.clone(),
+                Some(entry) => Rc::clone(entry),
                 None => {
-                    let entry = self.xml_for_bounded(&project, ns, true);
-                    resolved.insert(ns.to_owned(), entry.clone());
+                    let entry: Rc<Xmls> = Rc::new(self.xml_for_bounded(&project, ns, true));
+                    resolved.insert(ns.to_owned(), Rc::clone(&entry));
                     entry
                 }
             };
@@ -3052,8 +3163,13 @@ impl Plugin for Navigator {
         }
     }
 
-    fn run_command(&mut self, id: &str, _ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
-        Err(Error::NotFound(format!("command {id}")))
+    fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+        match id {
+            // The editor context menu's two camel-case entries.
+            "camel.copy" => run_camel_copy(ctx, false),
+            "camel.copy.upper" => run_camel_copy(ctx, true),
+            _ => Err(Error::NotFound(format!("command {id}"))),
+        }
     }
 }
 
@@ -3202,7 +3318,7 @@ impl Navigator {
 
     /// The parsed mapper XMLs declaring `namespace`: all the files the index
     /// (or a fresh lookup, cached by `xml_for`) maps it to.
-    fn mapper_xmls(&mut self, project: &Project, namespace: &str) -> Vec<(String, MapperXml)> {
+    fn mapper_xmls(&mut self, project: &Project, namespace: &str) -> Xmls {
         self.xml_for(project, namespace)
     }
 
@@ -3249,8 +3365,15 @@ impl Navigator {
 // needed and either side may be indexed first:
 //
 // - `stmt:{namespace}.{id}` — a statement *and* its mapper method: the XML
-//   id attribute and the Java method name are both definitions of it, so the
-//   gutter arrow on either jumps to the other;
+//   id attribute and the Java method name are both definitions of it, so a
+//   call string resolves to every definition (the XML id and each same-named
+//   method). No marker spells this key: a method name is shared by its
+//   overloads, so the same key's definitions would make two overloads'
+//   arrows jump to each other;
+// - `xstmt:{namespace}.{id}` — the XML-only statement definition: the gutter
+//   arrow on a mapper method spells this key, so its target is a statement
+//   or nothing (no XML, no arrow; overloads never target each other) —
+//   see [`XML_STMT_PREFIX`];
 // - `ns:{namespace}` — the `<mapper namespace>` attribute and the interface
 //   declaration are both definitions of it, so either side's arrow opens the
 //   other;
@@ -3325,12 +3448,32 @@ impl Navigator {
             out.definitions.push(a.clone());
             out.markers.push(a);
         }
+        // The ids seen more than once in this file: their `xstmt:` key stays
+        // unpublished (an ambiguous id would only multiply the arrow targets).
+        // One count over the ids — not a rescan per statement.
+        let mut id_counts: BTreeMap<&str, u32> = BTreeMap::new();
+        for s in &xml.statements {
+            *id_counts.entry(s.name.as_str()).or_insert(0) += 1;
+        }
         for s in &xml.statements {
             let key = format!("stmt:{}.{}#", ns.name, s.name);
             if fits(&key) && in_doc(s.range) {
                 let a = IndexAnchor { key: key.clone(), range: s.range };
                 out.definitions.push(a.clone());
                 out.markers.push(a);
+            }
+            // The XML-only definition of the id: a method's gutter arrow
+            // spells `xstmt:`, so statements are its only targets and an
+            // interface's same-named overloads never become them. A duplicate
+            // id (same namespace, same file) publishes none — the id is
+            // ambiguous within the file, and a second definition would only
+            // add a second marker target (the interactive path resolves the
+            // first).
+            if !s.name.is_empty() && id_counts[s.name.as_str()] == 1 {
+                let xkey = format!("{XML_STMT_PREFIX}{}.{}#", ns.name, s.name);
+                if fits(&xkey) && in_doc(s.range) {
+                    out.definitions.push(IndexAnchor { key: xkey, range: s.range });
+                }
             }
             // The typed-call key: the statement's id under the namespace's
             // simple name too, for the `userMapper.findById(id)` call sites a
@@ -3444,7 +3587,10 @@ impl Navigator {
         }
         // Every class/interface/enum/record of the file defines its `type:` key
         // under its package (`resultType="com.acme.User"` in any mapper XML
-        // resolves here). Cheap: one scan, no file I/O.
+        // resolves here). Cheap: one scan, no file I/O. The declarations are
+        // also the anchors for the members below, so the whole-text scan runs
+        // once (per type it used to re-run — a generated Example with inner
+        // types re-scanned its 7000 lines per inner type).
         let package = doc
             .text
             .lines()
@@ -3452,7 +3598,8 @@ impl Navigator {
         let lines = doc.text.lines().count() as u32;
         let in_doc = |range: Range| range.end.line < lines;
         let fits = |key: &str| key.len() <= MAX_KEY;
-        for decl in type_declarations(&doc.text) {
+        let decls = type_declarations(&doc.text);
+        for decl in &decls {
             let Some(package) = &package else { continue };
             // Both spellings the XML side may use: the FQN resolves a dotted
             // `resultType`, the simple name a bare one (an alias or an
@@ -3467,7 +3614,7 @@ impl Navigator {
             // The class's fields and getters define their property keys, so a
             // `property="…"` in a resultMap of this class resolves (the
             // getter's key names its property: `getName` → `name`).
-            for member in class_members(&doc.text, &decl.name) {
+            for member in class_members_of(&doc.text, decl) {
                 let key = format!("prop:{fqn}.{}#", member.name);
                 if fits(&key) && in_doc(member.range) {
                     out.definitions.push(IndexAnchor { key, range: member.range });
@@ -3489,13 +3636,22 @@ impl Navigator {
             out.markers.push(a);
         }
         for (m, _) in &java.methods {
-            // A method both defines its key (Go to Definition sees the method
-            // itself from a call string) and marks it (the gutter arrow opens
-            // the XML statement — the other definition of the key, once the
-            // XML is indexed).
+            // A method defines its key, so Go to Definition from a call string
+            // sees the method itself. Its marker is separate — see below.
             let key = format!("stmt:{}.{}#", name, m.name);
             if fits(&key) && in_doc(m.range) {
-                out.definitions.push(IndexAnchor { key: key.clone(), range: m.range });
+                out.definitions.push(IndexAnchor { key, range: m.range });
+            }
+        }
+        // The methods' gutter arrows. Each spells `xstmt:` (the XML-only
+        // statement key), so a target is a statement or nothing: an interface
+        // that is no mapper (`GetbrnService.CallGetBrn` and its overloads)
+        // draws no arrows, and two same-named methods never jump to each
+        // other. Same-named overloads all carry the marker — one statement id
+        // serves them all once the XML defines it, as `interface_links` does.
+        for (m, _) in &java.methods {
+            let key = format!("{XML_STMT_PREFIX}{}.{}#", name, m.name);
+            if fits(&key) && in_doc(m.range) {
                 out.markers.push(IndexAnchor { key, range: m.range });
             }
         }
@@ -3567,9 +3723,15 @@ impl Navigator {
                 out.markers.push(a);
             }
             for (m, _) in &kotlin.methods {
+                // The definition of the method's `stmt:` key (Go to Definition
+                // sees the method from a call string) and its marker on the
+                // XML-only `xstmt:` key — see `index_java` for why they differ.
                 let key = format!("stmt:{}.{}#", name, m.name);
                 if fits(&key) && in_doc(m.range) {
                     out.definitions.push(IndexAnchor { key: key.clone(), range: m.range });
+                }
+                let key = format!("{XML_STMT_PREFIX}{}.{}#", name, m.name);
+                if fits(&key) && in_doc(m.range) {
                     out.markers.push(IndexAnchor { key, range: m.range });
                 }
             }
@@ -3592,10 +3754,20 @@ impl Navigator {
             if ns.is_empty() || id.is_empty() {
                 continue;
             }
-            let key = format!("stmt:{ns}.{id}#");
             let range = Range::new(positions.of(s), positions.of(e));
-            if key.len() <= MAX_KEY && range.end.line < lines {
-                out.references.push(IndexAnchor { key: key.clone(), range });
+            if range.end.line >= lines {
+                continue;
+            }
+            // The reference keeps the full `stmt:` key (Go to Definition from
+            // the string may see the mapper method too); the marker spells
+            // the XML-only `xstmt:` key — the arrow's target is the
+            // statement, never a same-named method (overloads included).
+            let key = format!("stmt:{ns}.{id}#");
+            if key.len() <= MAX_KEY {
+                out.references.push(IndexAnchor { key, range });
+            }
+            let key = format!("{XML_STMT_PREFIX}{ns}.{id}#");
+            if key.len() <= MAX_KEY {
                 out.markers.push(IndexAnchor { key, range });
             }
         }
@@ -3610,6 +3782,15 @@ impl Navigator {
     /// `name: Type` Kotlin declaration scans the same from the other side.
     /// No file I/O: like every index answer, the resolution (does the
     /// interface exist, does the statement) is the graph's job.
+    ///
+    /// A runtime type (`Map map = …; map.get(k)`) publishes too — and its key
+    /// is defined by nobody, dead weight in the host's project-wide graph. On
+    /// a service-heavy codebase these outweighed the real ones five to one
+    /// (one project: 39,012 dead `tstmt:` anchors of 72,663 total), pushed the
+    /// graph past the host's association budget and made every later document
+    /// of the index sweep report "navigation association limit reached". A
+    /// runtime type can never be a project's mapper interface, so it publishes
+    /// nothing (see [`RUNTIME_TYPES`]).
     fn index_call_sites(&mut self, doc: &IndexedDocument, out: &mut Edges) {
         let lines = doc.text.lines().count() as u32;
         let decls = match doc.path.rsplit(['/', '\\']).next().unwrap_or(&doc.path).rsplit('.').next() {
@@ -3619,16 +3800,168 @@ impl Navigator {
         if decls.is_empty() {
             return;
         }
+        let grouped = DeclarationsByName::new(&decls);
         for site in parse_call_sites(&doc.text) {
             let Some(declared) = site.receiver.rsplit('.').next() else { continue };
-            let Some(d) = visible_declaration(&decls, declared, site.range.start) else { continue };
+            let Some(d) = grouped.visible(declared, site.range.start) else { continue };
             let type_name = d.type_name.as_str();
+            // The dotted check first: `java.util.Map` shares its simple name
+            // with the denylisted `Map` either way.
+            if type_name.contains('.') && JDK_PACKAGES.iter().any(|p| type_name.starts_with(p)) {
+                continue;
+            }
             let simple = type_name.rsplit('.').next().unwrap_or(type_name);
+            if RUNTIME_TYPES.iter().any(|t| *t == simple) {
+                continue;
+            }
             let key = format!("{TYPED_STMT_PREFIX}{}.{}#", simple, site.name);
             if key.len() <= MAX_KEY && site.range.end.line < lines {
                 out.references.push(IndexAnchor { key: key.clone(), range: site.range });
                 out.markers.push(IndexAnchor { key, range: site.range });
             }
+        }
+    }
+}
+
+/// Hidden test/bench hook: `index_call_sites` without the `Navigator` trait
+/// bound, so out-of-tree benches can time the call-site path alone. No
+/// runtime cost; not part of the plugin's public surface.
+#[doc(hidden)]
+impl Navigator {
+    pub fn index_call_sites_for_bench(&mut self, doc: &IndexedDocument, out: &mut Edges) {
+        self.index_call_sites(doc, out);
+    }
+}
+
+/// Hidden bench hook: the otherwise-private `class_members` scan.
+#[doc(hidden)]
+pub fn class_members_test_hook(text: &str, of: &str) -> Vec<Named> {
+    class_members(text, of)
+}
+
+/// Hidden bench hook: the otherwise-private `parse_xml` scan.
+#[doc(hidden)]
+pub fn bench_xml_hook(text: &str) -> MapperXml {
+    parse_xml(text)
+}
+
+/// The largest selection the camelCase command reads: a double-click selects a
+/// word, a column of a query or an identifier — a few dozen bytes. A larger
+/// selection (a whole line, a block) is not a field name, and converting
+/// (copying) it silently would only surprise.
+const MAX_CAMEL_INPUT: usize = 256;
+
+/// The selection's words, whatever case it is written in: boundaries are any
+/// non-letter/digit character (underscores, dots, a stray quote the
+/// selection caught) and, inside a separator-free run, the camel humps —
+/// `PARENT_DEPID` → `PARENT` `DEPID`, `ParentDeptId` (UpperCamelCase) →
+/// `Parent` `Dept` `Id`, `parseXMLString` → `parse` `XML` `String` (an
+/// upper run before a lower ends before its last upper). Empty runs are
+/// skipped; digits ride with their word (`A1`).
+fn camel_words(text: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    for chunk in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let chars: Vec<char> = chunk.chars().collect();
+        let mut word = String::new();
+        for (i, &c) in chars.iter().enumerate() {
+            if i > 0 && c.is_ascii_uppercase() && chars[i - 1].is_ascii_lowercase() && !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            word.push(c);
+            if c.is_ascii_uppercase()
+                && chars.get(i + 1).is_some_and(|&n| n.is_ascii_lowercase())
+                && word.chars().count() > 1
+            {
+                word.pop();
+                words.push(std::mem::take(&mut word));
+                word.push(c);
+            }
+        }
+        if !word.is_empty() {
+            words.push(word);
+        }
+    }
+    words
+}
+
+/// The words' lowerCamelCase form: the first word all lowercase, every
+/// following word capitalized, joined with nothing — `PARENT_DEPID` /
+/// `parent_depid` → `parentDepid`, `ORDER_TOTAL_AMOUNT` →
+/// `orderTotalAmount`, `getOrderList` → `getOrderList`. Input case never
+/// matters — the output normalizes it. Empty or all-separator input gives
+/// `None`.
+pub fn to_camel_case(text: &str) -> Option<String> {
+    let mut out = String::new();
+    for (i, w) in camel_words(text).iter().enumerate() {
+        if i == 0 {
+            out.push_str(&w.to_lowercase());
+        } else {
+            let mut cs = w.chars();
+            if let Some(first) = cs.next() {
+                out.extend(first.to_uppercase());
+                out.push_str(&cs.as_str().to_lowercase());
+            }
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// The words' UpperCamelCase (Pascal) form: every word capitalized and
+/// joined with nothing — `PARENT_DEPID` → `ParentDepid`, `parent.dept.id` →
+/// `ParentDeptId`, `getOrderList` → `GetOrderList`. Same word boundaries as
+/// [`to_camel_case`]; `None` when nothing convertible.
+pub fn to_pascal_case(text: &str) -> Option<String> {
+    let mut out = String::new();
+    for w in camel_words(text) {
+        let mut cs = w.chars();
+        if let Some(first) = cs.next() {
+            out.extend(first.to_uppercase());
+            out.push_str(&cs.as_str().to_lowercase());
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// The camel-case commands (`camel.copy` lower, `camel.copyUpper` upper —
+/// the editor context menu's two entries): the selection — what a
+/// double-click on a column or field picks — becomes lowerCamelCase or
+/// UpperCamelCase and goes to the clipboard. A cursor (an empty selection),
+/// a too large selection or a non-identifier says so in a notification and
+/// does nothing; several selections copy the first (the one the menu was
+/// opened on). Returns `Ok(None)`: the notification already says what
+/// happened.
+fn run_camel_copy(ctx: &Invocation, upper: bool) -> Result<Option<String>, Error> {
+    let editor = ctx.editor().ok_or_else(|| Error::Failed("no file is open".into()))?;
+    let selections = editor.selections()?;
+    let first = selections.first().ok_or_else(|| Error::Failed("no selection".into()))?;
+    if first.is_empty() {
+        host::notify(NotificationLevel::Info, "MyBatis Helper", "Select a field first (double-click it), then convert.");
+        return Ok(None);
+    }
+    let doc = editor.document()?;
+    let Some(text) = doc.text_in(*first) else {
+        host::notify(NotificationLevel::Info, "MyBatis Helper", "The selection is outside the document.");
+        return Ok(None);
+    };
+    let trimmed = text.trim();
+    if trimmed.len() > MAX_CAMEL_INPUT {
+        host::notify(
+            NotificationLevel::Info,
+            "MyBatis Helper",
+            "The selection is too long to be a field name; select one identifier.",
+        );
+        return Ok(None);
+    }
+    let converted = if upper { to_pascal_case(trimmed) } else { to_camel_case(trimmed) };
+    match converted {
+        Some(camel) => {
+            host::copy_to_clipboard(&camel)?;
+            host::notify(NotificationLevel::Info, "MyBatis Helper", &format!("Copied {camel}"));
+            Ok(None)
+        }
+        None => {
+            host::notify(NotificationLevel::Info, "MyBatis Helper", "The selection has no letters or digits to convert.");
+            Ok(None)
         }
     }
 }

@@ -173,14 +173,14 @@ fn indexes_kotlin_interfaces() {
     let (defs, refs, markers) = keys(&edges);
     assert_eq!(defs, ["ns:com.acme.UserMapper#", "stmt:com.acme.UserMapper.findById#", "stmt:com.acme.UserMapper.insert#", "stmt:com.acme.UserMapper.search#", "type:Other#", "type:UserMapper#", "type:com.acme.Other#", "type:com.acme.UserMapper#"]);
     assert!(refs.is_empty());
-    assert_eq!(markers, ["ns:com.acme.UserMapper#", "stmt:com.acme.UserMapper.findById#", "stmt:com.acme.UserMapper.insert#", "stmt:com.acme.UserMapper.search#"]);
+    assert_eq!(markers, ["ns:com.acme.UserMapper#", "xstmt:com.acme.UserMapper.findById#", "xstmt:com.acme.UserMapper.insert#", "xstmt:com.acme.UserMapper.search#"]);
     // Statement calls by name in a Kotlin class index like the Java side's.
     let calls = "class UserService {\n    fun get(id: Long) {\n        session.selectList(\"com.acme.UserMapper.findById\", id)\n    }\n}\n";
     let edges = n.index(&indexed("src/main/kotlin/UserService.kt", calls));
     let (defs, refs, markers) = keys(&edges);
     assert_eq!(defs, Vec::<String>::new());
     assert_eq!(refs, ["stmt:com.acme.UserMapper.findById#"]);
-    assert_eq!(markers, ["stmt:com.acme.UserMapper.findById#"]);
+    assert_eq!(markers, ["xstmt:com.acme.UserMapper.findById#"], "the string call's marker spells the XML-only key");
 }
 
 const ANNOTATED: &str = concat!(
@@ -230,10 +230,12 @@ fn indexes_xml_definitions_and_markers() {
             "stmt:com.acme.UserMapper.insert#",
             "tstmt:UserMapper.findById#",   // the typed-call alias (simple name)
             "tstmt:UserMapper.insert#",
+            "xstmt:com.acme.UserMapper.findById#", // the XML-only key a method's arrow spells
+            "xstmt:com.acme.UserMapper.insert#",
         ]
     );
     assert_eq!(refs, ["type:User#"], "the bare `resultType` is published under its simple name");
-    assert_eq!(markers, ["ns:com.acme.UserMapper#", "stmt:com.acme.UserMapper.#", "stmt:com.acme.UserMapper.findById#", "stmt:com.acme.UserMapper.insert#"]);
+    assert_eq!(markers, ["ns:com.acme.UserMapper#", "stmt:com.acme.UserMapper.#", "stmt:com.acme.UserMapper.findById#", "stmt:com.acme.UserMapper.insert#"], "the XML side's own arrows stay the `stmt:` keys");
     // The `findById` definition sits on the id value's range (line 2, UTF-16).
     let def = edges.definitions.iter().find(|a| a.key == "stmt:com.acme.UserMapper.findById#").unwrap();
     assert_eq!(def.range.start, Position::new(2, 14));
@@ -263,6 +265,7 @@ fn indexes_xml_references() {
             "sql:com.acme.UserMapper.cols#",
             "stmt:com.acme.UserMapper.find#",
             "tstmt:UserMapper.find#",
+            "xstmt:com.acme.UserMapper.find#",
         ]
     );
     // `extends="other.ns.Parent"` is dotted (another namespace), the bare
@@ -281,7 +284,8 @@ fn indexes_xml_references() {
 /// The Java side of the index: interface methods define `stmt:` keys (the
 /// XML side defines the same ones), `@Results` ids define `rm:` keys,
 /// `@ResultMap` references them, and statement calls in ordinary classes
-/// reference the statement keys.
+/// reference the statement keys. The methods' markers spell `xstmt:` (the
+/// XML-only key) so overloads never become each other's targets.
 #[test]
 fn indexes_java_definitions_refs_and_calls() {
     let mut n = Navigator::default();
@@ -299,7 +303,7 @@ fn indexes_java_definitions_refs_and_calls() {
         ]
     );
     assert_eq!(refs, Vec::<String>::new(), "the namespace key is defined on both sides, never referenced");
-    assert_eq!(markers, ["ns:com.acme.UserMapper#", "stmt:com.acme.UserMapper.findById#", "stmt:com.acme.UserMapper.insert#", "stmt:com.acme.UserMapper.search#"]);
+    assert_eq!(markers, ["ns:com.acme.UserMapper#", "xstmt:com.acme.UserMapper.findById#", "xstmt:com.acme.UserMapper.insert#", "xstmt:com.acme.UserMapper.search#"]);
     // The `findById` definition sits on the method name (line 5).
     let def = edges.definitions.iter().find(|a| a.key == "stmt:com.acme.UserMapper.findById#").unwrap();
     assert_eq!(def.range.start, Position::new(5, 9));
@@ -314,10 +318,63 @@ fn indexes_java_definitions_refs_and_calls() {
     // `missingMapper.gone` and `com.acme.UserMapper.nostmt` are still
     // published: the graph decides whether their statements exist.
     assert_eq!(refs, ["stmt:com.acme.UserMapper.findById#", "stmt:com.acme.UserMapper.insert#", "stmt:com.acme.UserMapper.nostmt#", "stmt:missingMapper.gone#"]);
-    assert_eq!(refs, markers, "call sites are markers too");
+    assert_eq!(markers, ["xstmt:com.acme.UserMapper.findById#", "xstmt:com.acme.UserMapper.insert#", "xstmt:com.acme.UserMapper.nostmt#", "xstmt:missingMapper.gone#"], "one marker per call site, spelled on the XML-only key");
     // The first call's range covers the string value on its line.
     let first = edges.references.iter().find(|a| a.key == "stmt:com.acme.UserMapper.findById#").unwrap();
     assert_eq!(first.range.start, Position::new(4, 43));
+}
+
+/// Two same-named overloads in an interface that is no mapper share their
+/// `stmt:` key; the markers spell the XML-only `xstmt:` key, so the methods
+/// do not become each other's arrow targets (issue #3: the two-parameter
+/// overload's arrow jumped to the one-parameter one and back), and a
+/// duplicate method name keeps only the first occurrence's marker.
+#[test]
+fn indexes_overloads_without_cross_markers() {
+    const OVERLOADED: &str = concat!(
+        "package com.acme;\n\n",
+        "public interface GetbrnService {\n",
+        "    GetbrnIo CallGetBrn(GetbrnIo getbrnIO, GetbrnCache getbrnCache);\n\n",
+        "    GetbrnIo CallGetBrn(GetbrnIo getbrnIO);\n",
+        "}\n",
+    );
+    let mut n = Navigator::default();
+    let edges = n.index(&indexed("/project/src/main/java/com/acme/GetbrnService.java", OVERLOADED));
+    let (defs, refs, markers) = keys(&edges);
+    // The definitions still name both methods (Go to Definition from a call
+    // string may see each)…
+    assert_eq!(
+        defs,
+        ["ns:com.acme.GetbrnService#", "stmt:com.acme.GetbrnService.CallGetBrn#", "type:GetbrnService#", "type:com.acme.GetbrnService#"]
+    );
+    assert!(refs.is_empty());
+    // …but the one statement marker is the `xstmt:` key, published once for
+    // the first occurrence: with no XML in the project it resolves to
+    // nothing, so no arrow at all — never an arrow onto the other overload.
+    // (The interface declaration keeps its `ns:` arrow to the XML's
+    // namespace, if one appears.)
+    assert_eq!(markers, ["ns:com.acme.GetbrnService#", "xstmt:com.acme.GetbrnService.CallGetBrn#"]);
+    let marker = edges.markers.iter().find(|a| a.key.starts_with("xstmt:")).unwrap();
+    assert_eq!(marker.range.start.line, 3, "the first overload owns the name's single marker");
+}
+
+/// A duplicate statement id in one XML file publishes no `xstmt:` definition
+/// (the id is ambiguous within the file), while every `stmt:` definition and
+/// marker is kept as before.
+#[test]
+fn indexes_duplicate_xml_ids_without_xstmt() {
+    const DUPLICATED: &str = concat!(
+        "<?xml version=\"1.0\"?>\n",                          // 0
+        "<mapper namespace=\"com.acme.UserMapper\">\n",       // 1
+        "  <select id=\"find\">select 1</select>\n",          // 2
+        "  <select id=\"find\">select 2</select>\n",          // 3
+        "</mapper>\n",                                        // 4
+    );
+    let mut n = Navigator::default();
+    let edges = n.index(&indexed("/project/src/main/resources/mapper/UserMapper.xml", DUPLICATED));
+    let (defs, _, markers) = keys(&edges);
+    assert_eq!(defs, ["ns:com.acme.UserMapper#", "stmt:com.acme.UserMapper.find#", "tstmt:UserMapper.find#"]);
+    assert_eq!(markers, ["ns:com.acme.UserMapper#", "stmt:com.acme.UserMapper.find#"]);
 }
 
 /// A mapper XML, found by the namespace search like the host's Find in Files would.
@@ -1732,7 +1789,7 @@ fn resolves_same_named_declarations_in_scope() {
     );
     // A call before the only declaration (a broken fragment's shape) still
     // resolves — the fallback keeps any match better than none.
-    let early = visible_declaration(&decls, "mapper", Position::new(0, 0));
+    let early = DeclarationsByName::new(&decls).visible("mapper", Position::new(0, 0));
     assert_eq!(early.map(|d| d.type_name.as_str()), Some("UserMapper"), "the first declaration falls back");
 }
 
@@ -1755,7 +1812,7 @@ fn restores_a_field_after_a_shadowing_parameter_ends() {
     // The call in `users()` (line 3) sees the field, not the dead
     // parameter.
     assert_eq!(
-        visible_declaration(&decls, "mapper", Position::new(3, 20)).map(|d| d.type_name.as_str()),
+        DeclarationsByName::new(&decls).visible("mapper", Position::new(3, 20)).map(|d| d.type_name.as_str()),
         Some("UserMapper"),
         "the field is visible again after the parameter's method ends"
     );
@@ -1804,7 +1861,7 @@ fn restores_a_field_after_a_shadowing_local_ends() {
     assert_eq!(field.map(|d| d.block), Some(None), "the field is file-wide: {decls:?}");
     // The call in `users()` (line 6) sees the field, not the dead local.
     assert_eq!(
-        visible_declaration(&decls, "mapper", Position::new(6, 22)).map(|d| d.type_name.as_str()),
+        DeclarationsByName::new(&decls).visible("mapper", Position::new(6, 22)).map(|d| d.type_name.as_str()),
         Some("UserMapper"),
         "the field is visible again after the local's method ends"
     );
@@ -1897,10 +1954,79 @@ fn indexes_typed_call_sites() {
         ["stmt:com.acme.UserMapper.findById#", "tstmt:UserMapper.findById#", "tstmt:UserMapper.insert#"],
         "the string call keeps its full key, the typed calls publish the alias: {refs:?}"
     );
-    assert_eq!(refs, markers, "call sites are markers too");
+    // The typed call sites keep their `tstmt:` markers (the XML defines that
+    // key, the interface's methods never do); the string call's marker moved
+    // to its `xstmt:` key.
+    assert_eq!(
+        markers,
+        ["tstmt:UserMapper.findById#", "tstmt:UserMapper.insert#", "xstmt:com.acme.UserMapper.findById#"]
+    );
     // The reference sits on the method name, not the whole call.
     let site = edges.references.iter().find(|a| a.key == "tstmt:UserMapper.findById#").unwrap();
     assert_eq!(site.range.start, Position::new(3, 50));
+}
+
+/// Runtime-typed receivers publish nothing: a `Map map`/`String s` local's
+/// `map.get(k)`/`s.isEmpty()` can only be a same-file method or another
+/// library's API — never a mapper statement — so its dead `tstmt:` key
+/// (defined by nobody, weight in the host's project-wide association graph)
+/// must not be published, while the mapper-typed call sites around it do.
+/// (The v0.7.4 regression fix: one project carried 39,012 dead anchors of
+/// 72,663 total and pushed the graph past the host's association budget.)
+#[test]
+fn skips_runtime_typed_call_sites() {
+    let _host = MockHost::install();
+    let mut n = Navigator::default();
+    const MIXED: &str = concat!(
+        "package com.acme;\n",
+        "import java.util.Map;\n",
+        "public class UserService {\n",
+        "    private UserMapper userMapper;\n",
+        "    public User find(Map<String, Object> params, long id) {\n",
+        "        params.get(\"id\");\n",
+        "        String s = String.valueOf(id);\n",
+        "        s.isEmpty();\n",
+        "        java.util.List<Object> list = new java.util.ArrayList<>();\n",
+        "        list.add(params);\n",
+        "        userMapper.findById(id);\n",
+        "        this.userMapper.insert(params);\n",
+        "        return userMapper.selectPlain(id);\n",
+        "    }\n",
+        "}\n",
+    );
+    let edges = n.index(&indexed("/project/src/main/java/com/acme/UserService.java", MIXED));
+    let (_, refs, markers) = keys(&edges);
+    // Only the mapper-typed sites survive, all three of them.
+    assert_eq!(
+        refs,
+        [
+            "tstmt:UserMapper.findById#",
+            "tstmt:UserMapper.insert#",
+            "tstmt:UserMapper.selectPlain#"
+        ],
+        "runtime-typed sites publish nothing, mapper-typed ones all survive: {refs:?}"
+    );
+    assert_eq!(markers, refs, "each survivor keeps its marker: {markers:?}");
+    // The dead keys the old index published for these shapes.
+    for dead in ["tstmt:Map.get#", "tstmt:String.isEmpty#", "tstmt:List.add#", "tstmt:String.valueOf#"] {
+        assert!(
+            !refs.iter().any(|k| k == dead),
+            "`{dead}` is defined by nobody and must not be published: {refs:?}"
+        );
+    }
+    // A dotted JDK type (`java.util.Map`) is skipped by the package check
+    // before the simple-name denylist even runs.
+    const DOTTED: &str = concat!(
+        "package com.acme;\n",
+        "public class OtherService {\n",
+        "    public void q(java.util.Map<String, Object> params) {\n",
+        "        params.get(\"id\");\n",
+        "    }\n",
+        "}\n",
+    );
+    let edges = n.index(&indexed("/project/src/main/java/com/acme/OtherService.java", DOTTED));
+    let (_, refs, _) = keys(&edges);
+    assert!(!refs.iter().any(|k| k.starts_with("tstmt:")), "the dotted JDK type publishes nothing: {refs:?}");
 }
 
 /// An edited mapper XML is re-parsed: the cached parse of the old text
@@ -2306,3 +2432,71 @@ fn persists_a_split_namespace() {
     assert_eq!(n.line_markers(&java).len(), 2, "the persisted entry holds both files");
 }
 
+
+// --- the camelCase context-menu command (`camel.copy`) -------------------------
+
+#[test]
+fn converts_names_to_camel_case() {
+    // lowerCamelCase: first word lowercase, the rest capitalized, no joiner.
+    // Separators (underscore, dot, space, a stray quote) mark the words.
+    assert_eq!(to_camel_case("PARENT_DEPID").as_deref(), Some("parentDepid"));
+    assert_eq!(to_camel_case("parent_depid").as_deref(), Some("parentDepid"));
+    assert_eq!(to_camel_case("ORDER_TOTAL_AMOUNT").as_deref(), Some("orderTotalAmount"));
+    assert_eq!(to_camel_case("USER_A1_ID").as_deref(), Some("userA1Id"));
+    assert_eq!(to_camel_case("create_time").as_deref(), Some("createTime"));
+    assert_eq!(to_camel_case("parent.dept.id").as_deref(), Some("parentDeptId"));
+    assert_eq!(to_camel_case("'PARENT_ID'").as_deref(), Some("parentId"));
+    // UpperCamelCase / camel input: the humps are the word boundaries.
+    assert_eq!(to_camel_case("ParentDeptId").as_deref(), Some("parentDeptId"));
+    assert_eq!(to_camel_case("parentDeptId").as_deref(), Some("parentDeptId"));
+    assert_eq!(to_camel_case("getOrderList").as_deref(), Some("getOrderList"));
+    assert_eq!(to_camel_case("UserName").as_deref(), Some("userName"));
+    // An upper run before a lower ends before its last upper.
+    assert_eq!(to_camel_case("parseXMLString").as_deref(), Some("parseXmlString"));
+    // Pascal: every word capitalized, same boundaries.
+    assert_eq!(to_pascal_case("PARENT_DEPID").as_deref(), Some("ParentDepid"));
+    assert_eq!(to_pascal_case("parent.dept.id").as_deref(), Some("ParentDeptId"));
+    assert_eq!(to_pascal_case("getOrderList").as_deref(), Some("GetOrderList"));
+    assert_eq!(to_pascal_case("userName").as_deref(), Some("UserName"));
+    assert_eq!(to_pascal_case("parseXMLString").as_deref(), Some("ParseXmlString"));
+    assert_eq!(to_pascal_case("___"), None);
+    // Nothing convertible: None; digits alone are kept.
+    assert_eq!(to_camel_case("___"), None);
+    assert_eq!(to_camel_case(""), None);
+    assert_eq!(to_camel_case("123"), Some("123".into()));
+}
+
+/// Both commands read the focused editor's first selection, copy its camel
+/// form and say what they copied; a cursor alone does nothing.
+#[test]
+fn camel_copy_commands_use_the_selection() {
+    let host = MockHost::install();
+    let line = "        select PARENT_DEPID, parent_name from sys_dept";
+    host.open_editor(
+        "/project/src/main/resources/mapper/DeptMapper.xml",
+        "xml",
+        &format!("{line}\n"),
+        // Double-click picked `PARENT_DEPID` (columns 15..27 on line 0).
+        &[(0, 15, 0, 27)],
+    );
+    let ctx = host.invocation();
+
+    // Lower camelCase.
+    Navigator::default().run_command("camel.copy", &ctx, None).unwrap();
+    assert_eq!(host.clipboard().as_deref(), Some("parentDepid"));
+    assert!(host.notifications()[0].body.contains("parentDepid"));
+
+    // Upper camelCase (Pascal).
+    Navigator::default().run_command("camel.copy.upper", &ctx, None).unwrap();
+    assert_eq!(host.clipboard().as_deref(), Some("ParentDepid"));
+    assert!(host.notifications()[1].body.contains("ParentDepid"));
+
+    // A cursor (an empty selection) is told to select a field first.
+    host.open_editor("/project/a.xml", "xml", "x", &[(0, 0, 0, 0)]);
+    let ctx = host.invocation();
+    Navigator::default().run_command("camel.copy", &ctx, None).unwrap();
+    assert!(host.notifications().last().unwrap().body.contains("Select a field"));
+
+    // An unknown command is still an error.
+    assert!(Navigator::default().run_command("nope", &ctx, None).is_err());
+}

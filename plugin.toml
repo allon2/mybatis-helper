@@ -1,11 +1,11 @@
 id = "allon2.mybatis-helper"
 name = "MyBatis Helper"
-version = "0.7.3"
+version = "0.7.4"
 description = "Jumps between MyBatis mapper interfaces and their XML statements, resultMaps, sql/include fragments, namespaces or annotation SQL, navigates typed calls (userMapper.findById), types, properties and OGNL expressions inside the XML, completes statement and sql ids and #{parameters}, and navigates statement calls by name (session.selectList(\"ns.id\")) in ordinary classes."
 description-file = "description.md"
 authors = ["allon2"]
 license = "Apache-2.0"
-change-notes = "0.7.3 — large files no longer burn the whole CPU budget: the Java/Kotlin scanners (typed-call sites, type/property declarations, call links, indexed call strings) convert offsets to line/column with a single forward walk instead of the SDK's from-scratch scan per item, and block close-lines are back-filled per open block — background indexing over a large service class crashed the plugin with 'exceeded its CPU budget (5000000000 fuel per call)' before. 0.7.2 — typed calls jump straight to the XML: userMapper.findById(id) in a service gets a gutter arrow and Go to Definition on the method name, no detour through Mapper.java (the receiver's declared type in the same file names the interface; Java and Kotlin). Also: type, property and OGNL navigation inside the mapper XML — resultType/type/ofType/javaType jump to the class, property= jumps to its field or getter, association/collection select= jumps to the other statement, and the first identifier of an if test / foreach collection jumps to the parameter's property. A namespace split over several XMLs (mapper/ + mapper/extend/) resolves whole: interface methods get arrows into both files, each pointing at the file that really defines the id. 0.7.1 — Kotlin mapper interfaces: gutter arrows and Go to Definition now work when the interface is written in Kotlin, both in the editor and from the background index. 0.7.0 — Search Everywhere: type `namespace.id` in the search box to jump straight to the statement in the mapper XML; bare ids match by prefix across namespaces, a trailing dot lists a namespace's statements. 0.6.1 — bilingual (English + Simplified Chinese) Markdown description and release notes. 0.6.0 — background full-project indexing: every mapper XML, mapper interface and statement call gets its gutter arrow and Go to Definition from the host's index."
+change-notes = "0.7.4 — convert to camelCase and copy: select a column or field (double-click) and right-click; two entries under MyBatis Helper convert the selection to lowerCamelCase (parentDepid) or UpperCamelCase (ParentDepid) and copy it to the clipboard for pasting into a resultMap, entity or service, in every editor. Also: background indexing no longer exhausts the host's navigation budget (runtime-typed call sites no longer publish dead anchors — one project went from 39,012 dead of 72,663 anchors to zero, ending the 'navigation association limit reached' skips), and overloaded methods no longer jump to each other (method arrows resolve through a new XML-only key). 0.7.3 — large files no longer burn the whole CPU budget: the Java/Kotlin scanners (typed-call sites, type/property declarations, call links, indexed call strings) convert offsets to line/column with a single forward walk instead of the SDK's from-scratch scan per item, and block close-lines are back-filled per open block — background indexing over a large service class crashed the plugin with 'exceeded its CPU budget (5000000000 fuel per call)' before. 0.7.2 — typed calls jump straight to the XML: userMapper.findById(id) in a service gets a gutter arrow and Go to Definition on the method name, no detour through Mapper.java (the receiver's declared type in the same file names the interface; Java and Kotlin). Also: type, property and OGNL navigation inside the mapper XML — resultType/type/ofType/javaType jump to the class, property= jumps to its field or getter, association/collection select= jumps to the other statement, and the first identifier of an if test / foreach collection jumps to the parameter's property. A namespace split over several XMLs (mapper/ + mapper/extend/) resolves whole: interface methods get arrows into both files, each pointing at the file that really defines the id. 0.7.1 — Kotlin mapper interfaces: gutter arrows and Go to Definition now work when the interface is written in Kotlin, both in the editor and from the background index. 0.7.0 — Search Everywhere: type `namespace.id` in the search box to jump straight to the statement in the mapper XML; bare ids match by prefix across namespaces, a trailing dot lists a namespace's statements. 0.6.1 — bilingual (English + Simplified Chinese) Markdown description and release notes. 0.6.0 — background full-project indexing: every mapper XML, mapper interface and statement call gets its gutter arrow and Go to Definition from the host's index."
 change-notes-file = "CHANGELOG.md"
 categories = ["frameworks"]
 engines.openidea = "^1.18"
@@ -13,7 +13,7 @@ wasm = "dist/plugin.wasm"
 activation = ["on-command:*"]
 
 [capabilities]
-required = ["project.read", "events", "storage"]
+required = ["project.read", "editor.read", "events", "storage", "clipboard"]
 
 [[contributes.providers]]
 kinds = ["definition", "line-markers", "completion"]
@@ -40,6 +40,35 @@ extensions = ["xml", "java", "kt"]
 [[contributes.searchCategories]]
 id = "statements"
 title = "MyBatis Statements"
+
+# Right-click a selected column/field in the editor (SQL, Java, Kotlin…):
+# two entries convert the selection (PARENT_DEPID, parent_depid,
+# ParentDeptId) to lowerCamelCase (parentDepid) or UpperCamelCase
+# (ParentDepid) and copy it to the clipboard, for pasting into a resultMap,
+# entity or service. Both live under one submenu. No `when`: the commands'
+# `when` is evaluated at menu-render time, when the open menu itself holds
+# focus and `editorFocus` is already false — the items would show greyed
+# out; and `editor.context` only exists in editors anyway. A run without a
+# selection answers with a notification.
+[[contributes.commands]]
+id = "camel.copy"
+title = "Convert to camelCase and Copy"
+category = "MyBatis Helper"
+
+[[contributes.commands]]
+id = "camel.copy.upper"
+title = "Convert to UpperCamelCase and Copy"
+category = "MyBatis Helper"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "camel.copy"
+submenu = "MyBatis Helper"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "camel.copy.upper"
+submenu = "MyBatis Helper"
 
 [contributes.settings]
 title = "MyBatis Helper"
