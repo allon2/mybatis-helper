@@ -1745,6 +1745,83 @@ fn scans_files_with_non_ascii_identifiers() {
     assert!(parse_call_sites(kotlin).iter().any(|s| s.name == "findById"));
 }
 
+/// A Java text block (`"""…"""`) is data, not code: its body must be skipped
+/// by every scanner, and a non-ASCII char inside it must not stall any
+/// ident-run loop (the 0.7.4 crash, issue #6 — `。`'s first byte 0xE3 cast
+/// to char reads `ã`, entered the member arm, whose char-based run scan
+/// found nothing and stepped nowhere until the 5-billion-fuel budget died).
+#[test]
+fn scans_text_blocks_with_full_width_punctuation() {
+    // The issue's minimal repro, through the public index entry point: the
+    // background indexer died on exactly this file. (A host is needed: the
+    // file's quotes route the index through the configured call methods.)
+    let _host = setup();
+    let repro = "package demo;\nclass Repro {\n    String s = \"\"\"\n        。\n        \"\"\";\n}\n";
+    let mut n = Navigator::default();
+    let edges = n.index(&indexed("/project/src/main/java/demo/Repro.java", repro));
+    let (defs, _, _) = keys(&edges);
+    assert!(
+        defs.iter().any(|k| k == "type:demo.Repro#" || k == "type:Repro#"),
+        "the class is indexed despite the text block: {defs:?}"
+    );
+    // The field `s` is a real member (`s =` at member level, before the
+    // block); the block's own `name =`-shaped lines coin nothing.
+    let props: Vec<_> = defs.iter().filter(|k| k.starts_with("prop:")).collect();
+    assert_eq!(props, ["prop:demo.Repro.s#"], "only the field itself is a member: {props:?}");
+    // Directly: members of a class whose text block holds SQL shapes. `sql`
+    // and `real` are the real fields (`sql =` before the block); the block's
+    // own `name =` shape coins nothing.
+    let class = "class Foo {\n    String sql = \"\"\"\n        select id, name = :x\n        from users\n        \"\"\";\n    int real;\n}\n";
+    let members: Vec<_> = class_members(class, "Foo").into_iter().map(|m| m.name).collect();
+    assert_eq!(members, ["sql", "real"], "the text block's `name =` shapes are content: {members:?}");
+    // An unterminated text block (being typed) ends the scan, never loops —
+    // and the field `sql` before it is still a member, while the block's
+    // full-width punctuation coins nothing.
+    let open = "class Foo {\n    String sql = \"\"\"\n        。";
+    let members: Vec<_> = class_members(open, "Foo").into_iter().map(|m| m.name).collect();
+    assert_eq!(members, ["sql"], "an unterminated text block ends the scan: {members:?}");
+    // An escaped quote before the closing delimiter (`\"""`) is content.
+    let escaped = "class Foo {\n    String s = \"\"\"a\\\"\"\"b\"\"\";\n    int real;\n}";
+    let members: Vec<_> = class_members(escaped, "Foo").into_iter().map(|m| m.name).collect();
+    assert_eq!(members, ["s", "real"], "`\\\"\"\"` does not close the block: {members:?}");
+    // The non-ASCII member arm still reads non-ASCII *identifiers* (the
+    // 0.7.2 fixture) — the fix narrows nothing.
+    let non_ascii = "class Foo {\n    String 名字;\n    String s = \"\"\"\n        。\n        \"\"\";\n}";
+    let members: Vec<_> = class_members(non_ascii, "Foo").into_iter().map(|m| m.name).collect();
+    assert_eq!(members, ["名字", "s"], "a non-ASCII field stays a member beside a text block: {members:?}");
+    // Plain (non-block) strings are still line-bounded: an unclosed quote on
+    // one line must not swallow the next line's full-width punctuation into
+    // the same trap.
+    let broken = "class Foo {\n    String s = \"\n    。\n}\n";
+    let _members = class_members(broken, "Foo");
+    // Annotation SQL in a text block: `#{…}` params and completion keep
+    // working (the delimiters are stripped like plain quotes).
+    let annotated = "interface M {\n    @Select(\"\"\"\n        select * from users where id = #{id}\n        \"\"\")\n    User findById(long id);\n}\n";
+    let java = parse_java(annotated);
+    assert_eq!(java.annotation_sql.len(), 1, "the text block SQL is found: {java:?}");
+    let sql = &java.annotation_sql[0];
+    assert_eq!(sql.params.len(), 1);
+    assert_eq!(sql.params[0].name, "id");
+    // A statement call by name whose string is a text block.
+    let calls = "class S {\n    void q() {\n        session.selectList(\"\"\"\n            com.acme.UserMapper.findById\n            \"\"\");\n    }\n}\n";
+    let refs = parse_calls(calls, &["selectList".to_owned()], &[]);
+    assert_eq!(refs.len(), 1, "the text block's statement is a call: {refs:?}");
+    assert_eq!(refs[0].statement.0, "com.acme.UserMapper.findById", "the delimiters are stripped: {refs:?}");
+    // A plain string still parses the same as ever (the text-block branch
+    // must not eat single-quoted strings).
+    let plain = "class S {\n    void q() {\n        session.selectList(\"com.acme.UserMapper.findById\");\n    }\n}\n";
+    let refs = parse_calls(plain, &["selectList".to_owned()], &[]);
+    assert_eq!(refs.len(), 1, "{refs:?}");
+    assert_eq!(refs[0].statement.0, "com.acme.UserMapper.findById", "{refs:?}");
+    assert_eq!(refs[0].statement.1, plain.find("\"com").unwrap() + 1, "the range still excludes the quotes");
+    assert_eq!(refs[0].statement.2, plain.rfind('"').unwrap(), "{refs:?}");
+    // Kotlin raw strings (the same `"""` shape) were already handled by the
+    // Kotlin tokenizer — a guard that the shared skip change does not affect
+    // their path.
+    let kotlin_raw = "class S {\n    val sql = \"\"\"\n        。\n    \"\"\"\n    fun q() {\n        userMapper.findById(1)\n    }\n}\n";
+    assert!(parse_call_sites(kotlin_raw).iter().any(|s| s.name == "findById"), "{kotlin_raw}");
+}
+
 /// Two methods with a same-named mapper parameter resolve independently:
 /// each call site's receiver names the declaration visible at it (the
 /// nearest earlier one), not the file's first match (the v0.7.2

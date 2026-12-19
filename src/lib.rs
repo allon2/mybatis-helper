@@ -404,8 +404,30 @@ fn ident(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }
 
-/// The index just past the string or char literal opening at `bytes[i]`.
+/// The index just past the string, char literal or text block opening at
+/// `bytes[i]`. A text block (Java `"""…"""`, the same shape as a Kotlin raw
+/// string) runs to its closing `"""` — its content is data, not code, and
+/// must never reach the scanners (full-width punctuation in one used to
+/// stall `class_members_of` to death, and its `name =` shapes made false
+/// members). An unterminated block runs to the end of the text: a block
+/// spans lines by definition, so no newline resync exists — a half-typed
+/// block hides the rest of the file until its closing `"""` is written, as
+/// it does for the compiler.
 fn skip_string(bytes: &[u8], mut i: usize) -> usize {
+    if bytes[i] == b'"' && bytes.get(i + 1) == Some(&b'"') && bytes.get(i + 2) == Some(&b'"') {
+        i += 3;
+        while i < bytes.len() {
+            match bytes[i] {
+                // Escapes lex as in a string literal: `\"""` (an escaped quote
+                // plus two raw ones) is content — javac's way to hold `"""` —
+                // not a closing delimiter.
+                b'\\' => i += 2,
+                b'"' if bytes.get(i + 1) == Some(&b'"') && bytes.get(i + 2) == Some(&b'"') => return i + 3,
+                _ => i += 1,
+            }
+        }
+        return bytes.len();
+    }
     let quote = bytes[i];
     i += 1;
     while i < bytes.len() {
@@ -679,7 +701,9 @@ fn annotations_of(head: &str) -> Vec<(String, usize, usize)> {
 }
 
 /// The string literals in annotation `args`: `(value, value start, value end)`
-/// with offsets in `args` (quotes excluded). Unterminated strings are skipped.
+/// with offsets in `args` (quotes excluded). A text block (`"""…"""`) counts
+/// as one literal — the quotes skipped are its six delimiter chars. Unterminated
+/// strings are skipped.
 fn string_literals(args: &str) -> Vec<(String, usize, usize)> {
     let bytes = args.as_bytes();
     let mut out = Vec::new();
@@ -687,9 +711,13 @@ fn string_literals(args: &str) -> Vec<(String, usize, usize)> {
     while s < bytes.len() {
         if bytes[s] == b'"' {
             let e = skip_string(bytes, s);
-            // Without the quotes; skip_string stops just past `"`.
             if e > s + 1 && bytes[e - 1] == b'"' {
-                out.push((args[s + 1..e - 1].to_owned(), s + 1, e - 1));
+                if bytes.get(s + 1) == Some(&b'"') && bytes.get(s + 2) == Some(&b'"') {
+                    // A text block: strip the `"""` on each side.
+                    out.push((args[s + 3..e - 3].to_owned(), s + 3, e - 3));
+                } else {
+                    out.push((args[s + 1..e - 1].to_owned(), s + 1, e - 1));
+                }
                 s = e;
             } else {
                 s += 1; // unterminated: not a string
@@ -735,7 +763,14 @@ fn annotation_string_arg(args: &str, key: &str) -> Option<(String, usize, usize)
                         if bytes.get(k) == Some(&b'"') {
                             let e = skip_string(bytes, k);
                             if e > k + 1 && bytes[e - 1] == b'"' {
-                                return Some((args[k + 1..e - 1].to_owned(), k + 1, e - 1));
+                                // A text block's delimiters are stripped
+                                // like a plain quote (an id may sit in one).
+                                let (vs, ve) = if bytes.get(k + 1) == Some(&b'"') && bytes.get(k + 2) == Some(&b'"') {
+                                    (k + 3, e - 3)
+                                } else {
+                                    (k + 1, e - 1)
+                                };
+                                return Some((args[vs..ve].to_owned(), vs, ve));
                             }
                         }
                         i = k;
@@ -1009,8 +1044,17 @@ fn class_members_of(text: &str, decl: &Named) -> Vec<Named> {
                 i += 1;
             }
             b';' => i += 1,
-            _ if ident(bytes[i] as char) => {
-                // A candidate name: an ident run at member level.
+            // The ident run is scanned per whole char (a legal non-ASCII
+            // field name — `int 计数;` — is a member like any other), so the
+            // entry test must decide on the whole char too, not on the byte:
+            // a multi-byte char's first byte cast to char may itself read
+            // alphanumeric (`。` = E3 80 82 → `ã`), and an arm entered on the
+            // byte whose run scan then finds nothing (the char `。` is
+            // punctuation) steps nowhere — an infinite loop that burned the
+            // whole CPU budget (the 0.7.5 crash, issue #6). Entry and run
+            // scan share the char predicate, so a run is never empty and the
+            // cursor always advances; the default arm steps whole chars.
+            _ if text[i..].chars().next().is_some_and(ident) => {
                 let j = text[i..].find(|c: char| !ident(c)).map_or(text.len(), |n| i + n);
                 let name = &text[i..j];
                 let mut k = j;
@@ -1287,9 +1331,24 @@ pub fn parse_calls(text: &str, methods: &[String], classes: &[String]) -> Vec<Ca
                             if bytes.get(k) == Some(&b'"') {
                                 let e = skip_string(bytes, k);
                                 if e > k + 1 && bytes[e - 1] == b'"' {
-                                    let value = &text[k + 1..e - 1];
+                                    // A text block's delimiters (`"""` each
+                                    // side) are stripped like a plain quote,
+                                    // and the block's incidental indentation
+                                    // trimmed off the key (a block spans
+                                    // lines; the statement id is one of them).
+                                    let (vs, ve) = if bytes.get(k + 1) == Some(&b'"') && bytes.get(k + 2) == Some(&b'"')
+                                    {
+                                        let (vs, ve) = (k + 3, e - 3);
+                                        let content = &text[vs..ve];
+                                        let lead = content.len() - content.trim_start().len();
+                                        let trail = content.len() - content.trim_end().len();
+                                        (vs + lead, ve - trail)
+                                    } else {
+                                        (k + 1, e - 1)
+                                    };
+                                    let value = &text[vs..ve];
                                     if value.contains('.') && !value.ends_with('.') {
-                                        out.push(CallRef { statement: (value.to_owned(), k + 1, e - 1) });
+                                        out.push(CallRef { statement: (value.to_owned(), vs, ve) });
                                     }
                                 }
                                 i = e;
