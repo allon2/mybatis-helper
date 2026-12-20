@@ -21,7 +21,7 @@ use openidea_plugin::search::{SearchItem, SearchPage, SearchProvider, SearchTarg
 use openidea_plugin::text::{offset, position};
 use openidea_plugin::{
     Context, Error, Event, EventKind, Invocation, Location, NotificationLevel, Plugin, Position, Project, Range,
-    TextQuery, host, register_plugin,
+    TextEdit, TextQuery, host, register_plugin,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -3227,6 +3227,8 @@ impl Plugin for Navigator {
             // The editor context menu's two camel-case entries.
             "camel.copy" => run_camel_copy(ctx, false),
             "camel.copy.upper" => run_camel_copy(ctx, true),
+            // The editor context menu's CDATA entry.
+            "cdata.wrap" => run_cdata_wrap(ctx),
             _ => Err(Error::NotFound(format!("command {id}"))),
         }
     }
@@ -4023,6 +4025,82 @@ fn run_camel_copy(ctx: &Invocation, upper: bool) -> Result<Option<String>, Error
             Ok(None)
         }
     }
+}
+
+/// The CDATA markers, with the escape note: XML has no way to hold the
+/// sequence `]]>` inside a CDATA section — a selection containing one cannot
+/// be wrapped faithfully, so the command refuses it rather than write broken
+/// XML.
+const CDATA_OPEN: &str = "<![CDATA[";
+const CDATA_CLOSE: &str = "]]>";
+
+/// The largest selection the CDATA command wraps: a statement's SQL body or a
+/// comparison — a few kilobytes at most. A larger selection is a mistake (a
+/// whole file) and wrapping it silently would only surprise.
+const MAX_CDATA_INPUT: usize = 64 * 1024;
+
+/// The editor context menu's CDATA entry: the selection is wrapped in
+/// `<![CDATA[…]]>` in place — one undoable change, the selection left
+/// covering the original text between the markers. A cursor (an empty
+/// selection), a too large selection, or a selection containing `]]>` (XML
+/// cannot hold that sequence inside a CDATA section) says so in a
+/// notification and does nothing. Several selections wrap the first (the one
+/// the menu was opened on). Returns `Ok(None)`: the notification already
+/// says what happened.
+fn run_cdata_wrap(ctx: &Invocation) -> Result<Option<String>, Error> {
+    let editor = ctx.editor().ok_or_else(|| Error::Failed("no file is open".into()))?;
+    let selections = editor.selections()?;
+    let Some(first) = selections.first() else {
+        return Err(Error::Failed("no selection".into()));
+    };
+    if first.is_empty() {
+        host::notify(NotificationLevel::Info, "MyBatis Helper", "Select the SQL text first (double-click or drag), then wrap it in CDATA.");
+        return Ok(None);
+    }
+    let doc = editor.document()?;
+    let Some(text) = doc.text_in(*first) else {
+        host::notify(NotificationLevel::Info, "MyBatis Helper", "The selection is outside the document.");
+        return Ok(None);
+    };
+    if text.len() > MAX_CDATA_INPUT {
+        host::notify(NotificationLevel::Info, "MyBatis Helper", "The selection is too large to wrap in CDATA.");
+        return Ok(None);
+    }
+    // Already wrapped: trim the markers off before re-wrapping, so running
+    // the command twice does not nest `<![CDATA[<![CDATA[…]]>]]>` — the
+    // second run unwraps and rewraps to the same text. An inner `]]>` means
+    // the prefix/suffix match spanned more than one wrapper (or nested ones):
+    // not a single wrapper, keep the text as is.
+    let body: &str = match text.strip_prefix(CDATA_OPEN).and_then(|t| t.strip_suffix(CDATA_CLOSE)) {
+        Some(inner) if inner.contains(CDATA_CLOSE) => text,
+        Some(inner) => inner,
+        None => text,
+    };
+    if body.contains(CDATA_CLOSE) {
+        host::notify(
+            NotificationLevel::Info,
+            "MyBatis Helper",
+            "The selection contains `]]>`, which cannot live inside a CDATA section.",
+        );
+        return Ok(None);
+    }
+    let wrapped = format!("{CDATA_OPEN}{body}{CDATA_CLOSE}");
+    // One edit on the first selection only (several selections wrap the one
+    // the menu was opened on), retried once if the user typed in between —
+    // the same staleness dance `transform_selections` does. Both attempts
+    // stale: say so and leave the text alone.
+    for _ in 0..2 {
+        let doc = editor.document()?;
+        if let Err(Error::Stale) =
+            editor.apply_edits(doc.version, &[TextEdit { range: *first, text: wrapped.clone() }])
+        {
+            continue;
+        }
+        host::notify(NotificationLevel::Info, "MyBatis Helper", "Wrapped the selection in CDATA.");
+        return Ok(None);
+    }
+    host::notify(NotificationLevel::Info, "MyBatis Helper", "The document changed while wrapping; try again.");
+    Ok(None)
 }
 
 #[cfg(test)]

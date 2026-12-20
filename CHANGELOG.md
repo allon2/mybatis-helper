@@ -1,5 +1,9 @@
 # What's New
 
+## 0.7.42
+
+- **Wrap in CDATA** — right-click a selected SQL fragment in any editor and pick *MyBatis Helper → Wrap in CDATA*: the selection is wrapped in `<![CDATA[…]]>` in place, one undoable change. Mapper XML holds SQL with `<`, `<=`, `&&` that XML would otherwise read as markup; now one right-click quotes it. Running the command on text that is already wrapped does not nest the markers; a selection containing `]]>` (which XML cannot hold inside a CDATA section) is refused with a notification; a cursor without a selection is told to select text first. Several selections wrap the one the menu was opened on. The plugin now asks for the `editor.write` capability (it edits the document; the camel-case commands only read and copy).
+
 ## 0.7.41
 
 - **Text blocks no longer crash the plugin** — a Java text block (`"""…"""`) holding full-width punctuation (`。`, `「`, `：`…) used to kill background indexing with *"exceeded its CPU budget (5000000000 fuel per call)"*, then restart and crash again on the same file (issue #5's neighbor, reported with a full analysis by @AngleSay in issue #6). Two causes stacked: the scanners read `"""` as two empty strings plus a plain quote (so the block's body reached them as code), and `class_members_of`'s identifier arm decided on the first *byte* — `。` begins with 0xE3, which cast to char is `ã`, an identifier char — but its per-character run scan found no identifier at all and stepped nowhere, spinning until the fuel ran out. Text blocks are now lexed as one literal through every Java scanner, and the member arm enters only on a whole identifier character, so the cursor always advances. Non-ASCII field names (`int 计数;`) still resolve, annotation SQL in a text block (`@Select("""…#{id}…""")`) still completes and links its `#{…}` parameters, and a statement call whose string is a text block (`selectList("""ns.id""")`) still navigates (its indentation trimmed).

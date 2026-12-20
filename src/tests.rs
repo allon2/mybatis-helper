@@ -2577,3 +2577,71 @@ fn camel_copy_commands_use_the_selection() {
     // An unknown command is still an error.
     assert!(Navigator::default().run_command("nope", &ctx, None).is_err());
 }
+
+// --- the CDATA context-menu command (`cdata.wrap`) ------------------------------
+
+/// The CDATA command wraps the first selection in `<![CDATA[…]]>` in place,
+/// one undoable edit; a cursor, a `]]>`-bearing selection or a re-wrap of an
+/// already wrapped selection behave as documented.
+#[test]
+fn cdata_wrap_command_edits_the_selection() {
+    let host = MockHost::install();
+
+    // A where-clause with XML-hostile characters gets wrapped in place.
+    let line = "        select * from users where age < 18 and name != 'a' and id > 10";
+    host.open_editor(
+        "/project/src/main/resources/mapper/UserMapper.xml",
+        "xml",
+        &format!("{line}\n"),
+        // The SQL after `where ` (columns 34..70 on line 0).
+        &[(0, 34, 0, 70)],
+    );
+    let ctx = host.invocation();
+    Navigator::default().run_command("cdata.wrap", &ctx, None).unwrap();
+    let expect = "        select * from users where <![CDATA[age < 18 and name != 'a' and id > 10]]>\n";
+    assert_eq!(host.editor_text(), expect, "the markers go around the selection, nothing else moves");
+    assert!(host.notifications().last().unwrap().body.contains("Wrapped"));
+
+    // Running it again on the wrapped text unwraps and rewraps — idempotent,
+    // no nested `<![CDATA[<![CDATA[`.
+    let doc = host.editor_text();
+    let start = doc.find("<![CDATA[").unwrap();
+    let end = doc.find("]]>").unwrap() + 3;
+    host.open_editor(
+        "/project/src/main/resources/mapper/UserMapper.xml",
+        "xml",
+        &doc,
+        &[(0, start as u32, 0, end as u32)],
+    );
+    let ctx = host.invocation();
+    Navigator::default().run_command("cdata.wrap", &ctx, None).unwrap();
+    assert_eq!(host.editor_text(), expect, "a second wrap is a no-op on the text");
+
+    // A cursor (an empty selection) is told to select text first.
+    host.open_editor("/project/a.xml", "xml", "abc", &[(0, 1, 0, 1)]);
+    let ctx = host.invocation();
+    Navigator::default().run_command("cdata.wrap", &ctx, None).unwrap();
+    assert!(host.notifications().last().unwrap().body.contains("Select the SQL text"));
+    assert_eq!(host.editor_text(), "abc", "nothing is inserted at a cursor");
+
+    // A selection containing `]]>` cannot be wrapped: XML has no escape for
+    // that sequence inside CDATA, so the command refuses.
+    host.open_editor("/project/b.xml", "xml", "x = array[i]]>y", &[(0, 0, 0, 14)]);
+    let ctx = host.invocation();
+    Navigator::default().run_command("cdata.wrap", &ctx, None).unwrap();
+    assert!(host.notifications().last().unwrap().body.contains("]]>"));
+    assert_eq!(host.editor_text(), "x = array[i]]>y", "the refusing case edits nothing");
+
+    // Several selections: only the first (the menu's) is wrapped.
+    host.open_editor("/project/c.xml", "xml", "aaa bbb", &[(0, 0, 0, 3), (0, 4, 0, 7)]);
+    let ctx = host.invocation();
+    Navigator::default().run_command("cdata.wrap", &ctx, None).unwrap();
+    assert_eq!(host.editor_text(), "<![CDATA[aaa]]> bbb", "the second selection is untouched");
+
+    // The wrapped text is one undoable edit on a live document: a plain
+    // single-quoted SQL fragment survives its own quote characters.
+    host.open_editor("/project/d.xml", "xml", "name like '%x%'", &[(0, 0, 0, 15)]);
+    let ctx = host.invocation();
+    Navigator::default().run_command("cdata.wrap", &ctx, None).unwrap();
+    assert_eq!(host.editor_text(), "<![CDATA[name like '%x%']]>");
+}
