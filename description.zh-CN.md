@@ -9,6 +9,7 @@ MyBatis Helper — mapper 导航与补全插件(OpenIDEA)。
 - **按名调用语句** — 普通类里按名调用语句(如 `getSqlSession().selectList("com.acme.UserMapper.findById", params)`),字符串字面量跳到 XML 语句的 `id` 并显示行号槽箭头。调用的方法名和接收者类可在设置中配置。
 - **搜索框定位语句** — 在搜索框输入 `命名空间.id`(如 `com.acme.UserMapper.findById`),直接跳到该语句在 mapper XML 中的位置。插件提供独立的 **MyBatis Statements** 标签页;只输 id(`findById`)时按前缀匹配项目里的各个命名空间,命名空间后加一个点则列出它的全部语句。
 - **转换为驼峰并复制** — 选中一个列名或字段(双击即可选中)后右键,*MyBatis 助手* 子菜单把选中文本转成小驼峰(`PARENT_DEPID` → `parentDepid`)或大驼峰并复制到剪贴板。按下划线、点号、空格和驼峰大写切词,混入的引号等杂散分隔符会被丢弃;菜单提供中文界面。
+- **包裹为 CDATA** — 选中一段 SQL(常含 `<`、`<=`、`&&` 等 XML 会当作标记的字符)后右键,*MyBatis 助手 → 包裹为 CDATA*:选区原位包上 `<![CDATA[…]]>`,一次可撤销的编辑。对已包裹的文本再跑一次不会嵌套定界符;含 `]]>` 的选区会被拒绝并提示;只有光标没有选区时会提示先选中文字。
 - **后台全量索引** — 项目里的每个 mapper XML、mapper 接口和语句调用字符串都由宿主的 document indexers 在后台建立索引,跳转直接从内存图返回,不再等待交互式调用;编辑器会显示索引进度。
 - **跨模块查找** — 工作区里 mapper XML 与调用方不在同一模块根目录时,插件会在其他打开的项目中继续查找(优先按文件名,再按 `namespace` 搜索),后台扫描可随时取消。
 - **一个命名空间多个 XML** — 命名空间拆成 `mapper/Foo.xml` 加手写的 `mapper/extend/Foo.xml`(generator 的常见落地方式)时按整体解析:接口方法在两个文件里都有箭头,语句调用与搜索框定位也覆盖全部文件。
