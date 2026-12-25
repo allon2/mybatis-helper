@@ -1,6 +1,6 @@
 use super::*;
 use openidea_plugin::mock::MockHost;
-use openidea_plugin::{TextMatch, TextSearch};
+use openidea_plugin::{FilesChanged, TextMatch, TextSearch};
 
 const JAVA: &str = "package com.acme;\n\nimport org.apache.ibatis.annotations.Param;\n\npublic interface UserMapper {\n    User findById(@Param(\"id\") long id);\n\n    int insert(User user);\n\n    default void helper() {}\n\n    List<User> search(String name, int limit);\n}\n";
 const XML: &str = "<?xml version=\"1.0\"?>\n<mapper namespace=\"com.acme.UserMapper\">\n  <select id=\"findById\" resultType=\"User\">\n    select * from users where id = #{id}\n  </select>\n  <insert id=\"insert\">\n    insert into users values (#{user})\n  </insert>\n  <select id=\"\">\n  </select>\n</mapper>\n";
@@ -2644,4 +2644,479 @@ fn cdata_wrap_command_edits_the_selection() {
     let ctx = host.invocation();
     Navigator::default().run_command("cdata.wrap", &ctx, None).unwrap();
     assert_eq!(host.editor_text(), "<![CDATA[name like '%x%']]>");
+}
+
+/// The issue-7 repro project under `tmp/issue7-repro/`, run through the real
+/// parsers end to end: the fixture must produce two-way navigation (interface
+/// markers → XML statements, XML ids → interface methods, string calls in the
+/// service → statements). Guards the fixture against drift.
+#[test]
+fn issue7_repro_project_navigates_both_ways() {
+    const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tmp/issue7-repro");
+    let java_text = std::fs::read_to_string(format!("{ROOT}/src/main/java/com/acme/mapper/UserMapper.java")).unwrap();
+    let xml_text = std::fs::read_to_string(format!("{ROOT}/src/main/resources/mapper/UserMapper.xml")).unwrap();
+    let svc_text = std::fs::read_to_string(format!("{ROOT}/src/main/java/com/acme/service/UserService.java")).unwrap();
+
+    // The interface parses to the FQN the XML's namespace spells.
+    let java = parse_java(&java_text);
+    assert_eq!(java.name.as_deref(), Some("com.acme.mapper.UserMapper"));
+    assert_eq!(java.methods.iter().map(|(m, _)| m.name.as_str()).collect::<Vec<_>>(), ["findById", "findAll", "insert"]);
+
+    // The XML's namespace matches, its ids cover the methods.
+    let xml = parse_xml(&xml_text);
+    assert_eq!(xml.namespace.as_ref().map(|n| n.name.as_str()), Some("com.acme.mapper.UserMapper"));
+    assert_eq!(xml.statements.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["findById", "findAll", "insert"]);
+
+    // End to end on the mock host: arrows on the interface, jumps from the XML.
+    let host = MockHost::install();
+    host.add_file("src/main/java/com/acme/mapper/UserMapper.java", &java_text);
+    host.add_file("src/main/resources/mapper/UserMapper.xml", &xml_text);
+    let pom = std::fs::read_to_string(format!("{ROOT}/pom.xml")).unwrap();
+    host.add_file("pom.xml", &pom);
+    let xml_for_search = xml_text.clone();
+    host.on_search(move |query, _| {
+        assert!(query.regex && query.include == ["**/*.xml"], "{query:?}");
+        let namespace = query.pattern.split(r#"["']"#).nth(1).unwrap_or_default().replace('\\', "");
+        let line = xml_for_search.lines().position(|l| l.contains(&format!("namespace=\"{namespace}\"")));
+        let matches = line
+            .map(|line| TextMatch {
+                location: Location {
+                    path: "/project/src/main/resources/mapper/UserMapper.xml".into(),
+                    range: Range::new(Position::new(line as u32, 0), Position::new(line as u32, 0)),
+                },
+                line: String::new(),
+            })
+            .into_iter()
+            .collect();
+        Ok(TextSearch { matches, limit_hit: false })
+    });
+    let mut n = Navigator::default();
+
+    let iface = doc("/project/src/main/java/com/acme/mapper/UserMapper.java", "java", &java_text);
+    let markers = n.line_markers(&iface);
+    assert_eq!(markers.iter().map(|m| m.line).collect::<Vec<_>>(), [10, 12, 14], "arrows on all three methods");
+    assert_eq!(markers[0].tooltip, "Go to UserMapper.xml: findById");
+
+    let xml_doc = doc("/project/src/main/resources/mapper/UserMapper.xml", "xml", &xml_text);
+    let to_java = n.definition(&xml_doc, Position::new(15, 20)); // on `findById` (1-based line 16)
+    assert_eq!(to_java.len(), 1);
+    assert!(to_java[0].path.ends_with("UserMapper.java"));
+    let markers = n.line_markers(&xml_doc);
+    assert_eq!(markers[0].tooltip, "Go to interface UserMapper");
+
+    // The service's string calls find their statements.
+    let svc = doc("/project/src/main/java/com/acme/service/UserService.java", "java", &svc_text);
+    let markers = n.line_markers(&svc);
+    assert_eq!(markers.len(), 3, "an arrow per call string");
+    assert!(markers.iter().all(|m| m.tooltip.contains("UserMapper")));
+}
+
+/// ===== Issue #8: statement generation + definition target =====
+
+const GEN_JAVA: &str = concat!(
+    "package com.acme.mapper;\n",
+    "\n",
+    "public interface UserMapper {\n",
+    "    User findById(@Param(\"id\") Long id);\n",
+    "\n",
+    "    int insert(User user);\n",
+    "\n",
+    "    List<User> search(String name, int limit);\n",
+    "\n",
+    "    void markDeleted(@Param(\"id\") Long id);\n",
+    "}\n",
+);
+
+/// The signature recovery reads return types and parameter types the marker
+/// parser does not keep: `@Param` names win in placeholders, generics
+/// (`List<User>`) land in `resultType`, dotted types shorten to their simple
+/// name (MyBatis aliases), `void` maps by the method name's verb.
+#[test]
+fn recovers_method_signatures_for_the_template() {
+    let caret = |name: &str| {
+        let java = parse_java(GEN_JAVA);
+        let (m, _) = java.methods.iter().find(|(mm, _)| mm.name == name).unwrap();
+        m.range.start
+    };
+    let m = method_at_caret(GEN_JAVA, caret("findById")).unwrap();
+    assert_eq!((m.name.as_str(), m.ret.as_deref(), m.params.len()), ("findById", Some("User"), 1));
+    assert_eq!(m.params[0], ("Long".to_owned(), "id".to_owned()));
+
+    let m = method_at_caret(GEN_JAVA, caret("search")).unwrap();
+    assert_eq!((m.name.as_str(), m.ret.as_deref()), ("search", Some("List<User>")));
+    assert_eq!(m.params.len(), 2);
+    assert_eq!(m.params[0], ("String".to_owned(), "name".to_owned()));
+
+    let m = method_at_caret(GEN_JAVA, caret("markDeleted")).unwrap();
+    assert_eq!((m.name.as_str(), m.ret.as_deref()), ("markDeleted", None));
+
+    let m = method_at_caret(GEN_JAVA, caret("insert")).unwrap();
+    assert_eq!((m.name.as_str(), m.ret.as_deref()), ("insert", Some("int")));
+}
+
+#[test]
+fn templates_follow_the_method_shape() {
+    let t = statement_template(&GeneratedMethod {
+        name: "findById".into(),
+        ret: Some("User".into()),
+        params: vec![("Long".into(), "id".into())],
+    });
+    assert_eq!(t, "<select id=\"findById\" resultType=\"User\">\n    #{id}\n</select>");
+
+    // insert: the single object parameter becomes `parameterType`, the tag
+    // follows the verb.
+    let t = statement_template(&GeneratedMethod {
+        name: "insertUser".into(),
+        ret: None,
+        params: vec![("com.acme.User".into(), "user".into())],
+    });
+    assert_eq!(t, "<insert id=\"insertUser\" parameterType=\"User\">\n    #{user}\n</insert>");
+
+    // update: no parameterType (two params or a verb-named map), tag by name.
+    let t = statement_template(&GeneratedMethod {
+        name: "updateUser".into(),
+        ret: None,
+        params: vec![("Long".into(), "id".into()), ("String".into(), "name".into())],
+    });
+    assert!(t.starts_with("<update id=\"updateUser\">"));
+    assert!(t.contains("#{id}"));
+    // A returning method still follows a write verb in its name (the count
+    // an insert/update/delete returns is normal); no resultType on writes.
+    let t = statement_template(&GeneratedMethod {
+        name: "updateReturning".into(),
+        ret: Some("int".into()),
+        params: vec![],
+    });
+    assert!(t.starts_with("<update id=\"updateReturning\">"), "{t}");
+    let t = statement_template(&GeneratedMethod {
+        name: "insertUser".into(),
+        ret: Some("int".into()),
+        params: vec![("com.acme.User".into(), "user".into())],
+    });
+    assert!(t.starts_with("<insert id=\"insertUser\" parameterType=\"User\">"), "{t}");
+}
+
+/// A fresh file: DOCTYPE, the namespace, every statement, the closing tag.
+#[test]
+fn fresh_xml_holds_all_statements() {
+    let t = fresh_mapper_xml(
+        "com.acme.mapper.UserMapper",
+        &["<select id=\"findById\" resultType=\"User\">\n    #{id}\n</select>".into(), "<delete id=\"remove\">\n</delete>".into()],
+        "    ",
+    );
+    assert!(t.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE mapper"));
+    assert!(t.contains("<mapper namespace=\"com.acme.mapper.UserMapper\">"));
+    assert!(t.contains("    <select id=\"findById\" resultType=\"User\">"));
+    assert!(t.contains("    <delete id=\"remove\">"));
+    assert!(t.ends_with("\n</mapper>\n"));
+}
+
+/// The whole Alt+Enter flow on the mock host: an interface with a mapping XML
+/// missing one method's statement; the offered action resolves to an edit
+/// inserting the statement before `</mapper>`, at the file's own indent.
+#[test]
+fn generates_the_missing_statement_into_the_existing_xml() {
+    let xml = concat!(
+        "<?xml version=\"1.0\"?>\n",
+        "<mapper namespace=\"com.acme.mapper.UserMapper\">\n",
+        "  <select id=\"findById\" resultType=\"User\">\n",
+        "    select * from users where id = #{id}\n",
+        "  </select>\n",
+        "</mapper>\n",
+    );
+    let host = MockHost::install();
+    host.add_file("src/main/java/com/acme/mapper/UserMapper.java", GEN_JAVA);
+    host.add_file("src/main/resources/mapper/UserMapper.xml", xml);
+    add_mapper(&host, "src/main/resources/mapper/UserMapper.xml", xml);
+    host.add_file("pom.xml", "<project/>");
+    let mut n = Navigator::default();
+    let iface = doc("/project/src/main/java/com/acme/mapper/UserMapper.java", "java", GEN_JAVA);
+    let java = parse_java(GEN_JAVA);
+    let (insert_m, _) = java.methods.iter().find(|(m, _)| m.name == "insert").unwrap();
+    let mut actions = n.file_actions(&iface, Range::new(insert_m.range.start, insert_m.range.start));
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].title, "Generate XML statement: insert");
+    assert!(actions[0].operations.is_empty() && actions[0].edits.is_empty(), "resolved on pick");
+
+    let resolved = n.resolve_file_action(&iface, actions.remove(0)).unwrap();
+    assert!(resolved.operations.is_empty(), "existing XML: an edit, not a create");
+    let (path, edits) = &resolved.edits[0];
+    assert!(path.ends_with("UserMapper.xml"));
+    assert_eq!(edits.len(), 1);
+    assert!(resolved.open.as_deref().unwrap().ends_with("UserMapper.xml"));
+    // Applying the edit to the XML text lands inside `</mapper>` at the
+    // file's two-space indent, parameters nested one level deeper.
+    let at = offset(xml, edits[0].range.start).unwrap();
+    let mut out = String::new();
+    out.push_str(&xml[..at]);
+    out.push_str(&edits[0].text);
+    out.push_str(&xml[at..]);
+    assert!(out.contains("  <insert id=\"insert\" parameterType=\"User\">"), "{out}");
+    assert!(out.contains("\n    #{user}\n  </insert>"));
+    assert!(out.rfind("<insert").unwrap() < out.rfind("</mapper>").unwrap());
+}
+
+/// No XML at all: the action creates the standard-layout file with every
+/// missing method's statement.
+#[test]
+fn creates_the_xml_when_the_namespace_has_no_file() {
+    let host = MockHost::install();
+    host.add_file("src/main/java/com/acme/mapper/UserMapper.java", GEN_JAVA);
+    add_mapper(&host, "src/main/resources/mapper/UserMapper.xml", "<?xml version=\"1.0\"?>\n<mapper namespace=\"com.acme.mapper.UserMapper\">\n</mapper>\n");
+    host.add_file("pom.xml", "<project/>");
+    let mut n = Navigator::default();
+    let iface = doc("/project/src/main/java/com/acme/mapper/UserMapper.java", "java", GEN_JAVA);
+    let java = parse_java(GEN_JAVA);
+    let (m, _) = java.methods.first().unwrap();
+    let actions = n.file_actions(&iface, Range::new(m.range.start, m.range.start));
+    assert_eq!(actions.len(), 1);
+    // The mock's `add_mapper` answers the namespace search with an empty XML
+    // file (so the namespace "exists"), but `read_file` returns that text and
+    // the resolve appends there. To exercise the *create* branch, resolve a
+    // namespace no file declares: point `data` at an unknown interface.
+    let action = FileAction {
+        title: "Generate XML statement: findById".into(),
+        kind: Some("quickfix".into()),
+        preferred: true,
+        operations: vec![],
+        edits: vec![],
+        open: None,
+        data: Some("generate-statement:findById".into()),
+    };
+    let doc2 = doc("/project/src/main/java/com/acme/other/OtherMapper.java", "java", "package com.acme.other;\npublic interface OtherMapper {\n    void doIt(Long id);\n}\n");
+    let resolved = n.resolve_file_action(&doc2, action).unwrap();
+    assert_eq!(resolved.operations.len(), 1);
+    match &resolved.operations[0] {
+        FileOperation::Create { path, text, overwrite } => {
+            assert_eq!(path, "src/main/resources/mapper/OtherMapper.xml");
+            assert!(!overwrite);
+            assert!(text.contains("<mapper namespace=\"com.acme.other.OtherMapper\">"));
+            assert!(text.contains("<update id=\"doIt\">"), "a void method's verb maps to update: {text}");
+        }
+        other => panic!("expected Create, got {other:?}"),
+    }
+    assert_eq!(resolved.open.as_deref(), Some("src/main/resources/mapper/OtherMapper.xml"));
+}
+
+/// The caret outside a method name offers nothing; a Kotlin file offers
+/// nothing (the generator is Java-only in this cut).
+#[test]
+fn file_actions_offer_nothing_off_a_method() {
+    let host = MockHost::install();
+    host.add_file("src/main/java/com/acme/mapper/UserMapper.java", GEN_JAVA);
+    host.add_file("pom.xml", "<project/>");
+    let mut n = Navigator::default();
+    let d1 = doc("/project/src/main/java/com/acme/mapper/UserMapper.java", "java", GEN_JAVA);
+    assert!(n.file_actions(&d1, Range::new(Position::new(1, 0), Position::new(1, 0))).is_empty(), "on `package`");
+    let wide = Range::new(Position::new(3, 4), Position::new(4, 4));
+    assert!(n.file_actions(&d1, wide).is_empty(), "a multiline selection");
+    let kdoc = doc("/project/src/main/kotlin/UserMapper.kt", "kotlin", "interface UserMapper { fun findById(): User }\n");
+    assert!(n.file_actions(&kdoc, Range::new(Position::new(0, 30), Position::new(0, 30))).is_empty());
+}
+
+/// `definitionTarget = "java"`: Go to Definition on a mapper method answers
+/// nothing from us (the IDE's declaration jump stands), the XML statement
+/// moves to Go to Implementation; the XML side's ids → methods are unchanged;
+/// the string-call links follow the XML in both modes.
+#[test]
+fn definition_target_java_moves_the_xml_jump_to_implementation() {
+    let host = setup();
+    host.set_setting("definitionTarget", "\"java\"");
+    let mut n = Navigator::default();
+    let java = doc("/project/src/main/java/com/acme/UserMapper.java", "java", JAVA);
+    // `java`: no XML jump in Definition …
+    assert!(n.definition(&java, Position::new(5, 12)).is_empty());
+    // … and the XML statement is on Implementation.
+    let impl_target = n.implementation(&java, Position::new(5, 12));
+    assert_eq!(impl_target.len(), 1);
+    assert!(impl_target[0].path.ends_with(".xml"));
+    // The XML side is unchanged in both modes: the id jumps to the method.
+    let xml_doc = doc("/project/src/main/resources/mapper/UserMapper.xml", "xml", XML);
+    assert_eq!(n.definition(&xml_doc, Position::new(2, 16)).len(), 1);
+    // On the XML side Implementation mirrors Definition: the statement id's
+    // Ctrl+Alt+Click also lands on the method (the statement *is* its
+    // implementation, the method its declaration).
+    let back = n.implementation(&xml_doc, Position::new(2, 16));
+    assert_eq!(back.len(), 1);
+    assert!(back[0].path.ends_with(".java"));
+    // Gutter arrows keep pointing XML-ward in the `java` mode too.
+    assert_eq!(n.line_markers(&java).len(), 2);
+    let _ = host;
+}
+
+/// The default (`definitionTarget` unset) keeps 0.7.2's behavior: Ctrl+Click
+/// straight to the XML, Implementation answers nothing.
+#[test]
+fn definition_target_defaults_to_xml() {
+    let _host = setup();
+    let mut n = Navigator::default();
+    let java = doc("/project/src/main/java/com/acme/UserMapper.java", "java", JAVA);
+    assert!(n.definition(&java, Position::new(5, 12)).len() == 1);
+    assert!(n.implementation(&java, Position::new(5, 12)).is_empty());
+}
+
+// --- startup-window recovery (issue #7): uncertain misses, XML-first flow ----
+
+/// A failed namespace search (the host's file index not ready yet, say) is an
+/// *uncertain* miss: it is not cached, so the next editor call retries at once
+/// and finds the XML the moment the host can answer — no 30-second dead window.
+#[test]
+fn an_uncertain_miss_is_not_cached_and_retries_at_once() {
+    let host = MockHost::install();
+    host.add_file("src/main/java/com/acme/UserMapper.java", JAVA);
+    host.add_file("src/main/resources/sql/users.xml", XML);
+    let state = std::rc::Rc::new(std::cell::Cell::new(0u8));
+    let searches = state.clone();
+    host.on_search(move |_, _| {
+        // First call fails (index not ready), later ones answer.
+        if searches.replace(searches.get() + 1) == 0 {
+            return Err(Error::Failed("index not ready".into()));
+        }
+        let location = Location {
+            path: "/project/src/main/resources/sql/users.xml".into(),
+            range: Range::new(Position::new(1, 0), Position::new(1, 0)),
+        };
+        Ok(TextSearch { matches: vec![TextMatch { location, line: String::new() }], limit_hit: false })
+    });
+    let mut n = Navigator::default();
+    let java = doc("/project/src/main/java/com/acme/UserMapper.java", "java", JAVA);
+    // The first call answers nothing (the search failed)…
+    assert!(n.line_markers(&java).is_empty());
+    // … but the very next call retries and resolves: nothing was cached.
+    let markers = n.line_markers(&java);
+    assert_eq!(markers.iter().map(|m| m.line).collect::<Vec<_>>(), [5, 7]);
+}
+
+/// A *proven* miss (the search answered `Ok` with no matches) is still cached:
+/// a namespace that is really not there does not re-search on every call.
+#[test]
+fn a_proven_miss_is_cached_within_the_ttl() {
+    let host = MockHost::install();
+    host.add_file("src/main/java/com/acme/UserMapper.java", JAVA);
+    let searches = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = searches.clone();
+    host.on_search(move |_, _| {
+        count.set(count.get() + 1);
+        Ok(TextSearch { matches: Vec::new(), limit_hit: false })
+    });
+    let mut n = Navigator::default();
+    let java = doc("/project/src/main/java/com/acme/UserMapper.java", "java", JAVA);
+    assert!(n.line_markers(&java).is_empty());
+    assert!(n.line_markers(&java).is_empty());
+    assert_eq!(searches.get(), 1, "the proven miss is cached: no second search");
+}
+
+/// Opening the mapper XML first — the workaround issue #7's reporter found —
+/// immediately fixes the Java side: the XML just parsed records its namespace
+/// in the index, and the interface resolves without any search at all.
+#[test]
+fn opening_the_xml_seeds_the_index_for_the_java_side() {
+    let host = MockHost::install();
+    host.add_file("src/main/java/com/acme/UserMapper.java", JAVA);
+    host.add_file("src/main/resources/sql/users.xml", XML);
+    // A failing search (the host's index not ready): after the XML was
+    // opened, the Java side must resolve from the seeded index alone.
+    host.on_search(|_, _| Err(Error::Failed("index not ready".into())));
+    let mut n = Navigator::default();
+    // The Java side first (the lookup fails): no arrows yet.
+    let java = doc("/project/src/main/java/com/acme/UserMapper.java", "java", JAVA);
+    assert!(n.line_markers(&java).is_empty(), "nothing resolves before the XML was seen");
+    // The user opens the mapper XML (differently named, so a file-name glob
+    // would not find it either — the record is what carries it).
+    let xml = doc("/project/src/main/resources/sql/users.xml", "xml", XML);
+    assert_eq!(n.line_markers(&xml).iter().map(|m| m.line).collect::<Vec<_>>(), [1, 2, 5]);
+    // Back to the Java tab: the arrows are there now, without a search.
+    let markers = n.line_markers(&java);
+    assert_eq!(markers.iter().map(|m| m.line).collect::<Vec<_>>(), [5, 7]);
+    assert_eq!(markers[0].target.as_ref().unwrap().path, "/project/src/main/resources/sql/users.xml");
+    // The refresh the XML opening asked for carries no path: the stale answer
+    // sits in the Java editors, and a path-scoped refresh reaches only the
+    // editor of that exact file (`lineMarkerGutter.ts` drops the event unless
+    // `event.path === ctx.path`). `None` lets every editor of the declared
+    // languages re-ask, gated by language and root.
+    let refreshes = host.line_marker_refreshes();
+    assert!(!refreshes.is_empty(), "opening the XML asked for a marker refresh");
+    assert!(refreshes.iter().all(|(_, path)| path.is_none()), "refreshes are not path-scoped");
+}
+
+/// The XML-first record *merges* into an existing positive entry (a namespace
+/// split over `mapper/` + `mapper/extend/`): opening the extend file adds its
+/// path instead of replacing the ones the fresh lookup already found.
+#[test]
+fn opening_an_extend_xml_merges_into_the_seeded_entry() {
+    const MAIN: &str = "<?xml version=\"1.0\"?>\n<mapper namespace=\"com.acme.UserDeptMapper\">\n  <select id=\"selectByPrimaryKey\">SELECT 1</select>\n</mapper>\n";
+    const EXTEND: &str = "<?xml version=\"1.0\"?>\n<mapper namespace=\"com.acme.UserDeptMapper\">\n  <select id=\"insertBatch\">INSERT MANY</select>\n</mapper>\n";
+    const IFACE: &str = "package com.acme;\n\npublic interface UserDeptMapper {\n    User selectByPrimaryKey(Long id);\n    int insertBatch(@Param(\"list\") java.util.List<User> list);\n}\n";
+    let host = MockHost::install();
+    host.add_file("src/main/java/com/acme/UserDeptMapper.java", IFACE);
+    host.add_file("src/main/resources/mapper/UserDeptMapper.xml", MAIN);
+    host.add_file("src/main/resources/mapper/extend/UserDeptMapper.xml", EXTEND);
+    host.add_file("pom.xml", "<project/>");
+    let mut n = Navigator::default();
+    // The Java side resolves the namespace through the file-name glob: both
+    // files are found and cached (two paths under one namespace).
+    let java = doc("/project/src/main/java/com/acme/UserDeptMapper.java", "java", IFACE);
+    assert_eq!(n.line_markers(&java).len(), 2);
+    // Opening the extend file again must keep the main file's path (the
+    // record merges, it does not replace with a single path).
+    let extend = doc("/project/src/main/resources/mapper/extend/UserDeptMapper.xml", "xml", EXTEND);
+    let _ = n.line_markers(&extend);
+    // The merge is observable through persistence: both paths survive it.
+    n.deactivate();
+    let mut n = Navigator::default();
+    n.activate(&Context::default()).unwrap();
+    assert_eq!(n.line_markers(&java).len(), 2, "the seeded entry kept both files");
+}
+
+/// A mapper XML created after a namespace was cached as missing drops the
+/// negative entries of its project: the next editor call looks the namespace
+/// up afresh instead of answering "no" from the cache.
+#[test]
+fn a_created_xml_drops_the_proven_misses() {
+    let host = MockHost::install();
+    host.add_file("src/main/java/com/acme/UserMapper.java", JAVA);
+    // The file-name glob misses (the XML is named differently), the search
+    // answers: a handler like `add_mapper`'s, over the file just created.
+    let xml_path = "src/main/resources/sql/users.xml";
+    host.on_search(move |query, _| {
+        let namespace = query.pattern.split(r#"["']"#).nth(1).unwrap_or_default().replace('\\', "");
+        let line = XML.lines().position(|l| l.contains(&format!("namespace=\"{namespace}\"")));
+        let matches = line
+            .map(|line| TextMatch {
+                location: Location {
+                    path: format!("/project/{xml_path}"),
+                    range: Range::new(Position::new(line as u32, 0), Position::new(line as u32, 0)),
+                },
+                line: String::new(),
+            })
+            .into_iter()
+            .collect();
+        Ok(TextSearch { matches, limit_hit: false })
+    });
+    let mut n = Navigator::default();
+    let java = doc("/project/src/main/java/com/acme/UserMapper.java", "java", JAVA);
+    // The namespace is proven missing while the file does not exist (the
+    // search `Ok`s with no matches).
+    assert!(n.line_markers(&java).is_empty());
+    // The user creates the mapper XML (git pull, or the generator).
+    host.add_file(xml_path, XML);
+    let batch = FilesChanged {
+        created: vec![format!("/project/{xml_path}")],
+        ..Default::default()
+    };
+    n.handle_events(
+        &[Event::FilesChanged(batch)],
+        &host.invocation(),
+    );
+    // The next call looks the namespace up afresh and resolves it.
+    let markers = n.line_markers(&java);
+    assert_eq!(markers.iter().map(|m| m.line).collect::<Vec<_>>(), [5, 7]);
+    assert_eq!(markers[0].target.as_ref().unwrap().path, "/project/src/main/resources/sql/users.xml");
+    // The created XML dropped the misses *and* asked for a marker refresh
+    // with no path (the graph side re-indexes the file on its own; the
+    // interactive Java editors are the ones holding the stale answer, and a
+    // path-scoped refresh cannot reach them).
+    let refreshes = host.line_marker_refreshes();
+    assert!(!refreshes.is_empty(), "the created XML asked for a marker refresh");
+    assert!(refreshes.iter().all(|(_, path)| path.is_none()), "refreshes are not path-scoped");
 }

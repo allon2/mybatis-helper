@@ -13,6 +13,13 @@
       "description": "Classes (or their simple names) a call must be made on to count: e.g. org.mybatis.spring.SqlSessionTemplate. The whole receiver matches, ends with an entry, or an entry ends with the receiver, so a getSqlSession() helper that returns SqlSessionTemplate also counts. Clear the list to match any receiver by method name alone.",
       "items": { "type": "string" },
       "default": ["org.mybatis.spring.SqlSessionTemplate", "org.apache.ibatis.session.SqlSession", "org.apache.ibatis.session.SqlSessionFactory"]
+    },
+    "definitionTarget": {
+      "type": "string",
+      "title": "Ctrl+Click target (Go to Definition)",
+      "description": "Where Ctrl+Click (Go to Definition) on a mapper method or a typed statement call goes. \"xml\": straight to the XML statement (MyBatis-style; Ctrl+Alt+Click / Go to Implementation then offers the mapper method). \"java\": to the mapper interface's method declaration, like the IDE's default for calls (Ctrl+Alt+Click then jumps to the XML statement). Either way the XML statement stays one Ctrl+Alt+Click away, and gutter arrows always point at the XML.",
+      "enum": ["xml", "java"],
+      "default": "xml"
     }
   }
 }

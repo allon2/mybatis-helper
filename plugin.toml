@@ -1,14 +1,14 @@
 id = "allon2.mybatis-helper"
 name = "MyBatis Helper"
-version = "0.7.42"
+version = "0.7.43"
 description = "Jumps between MyBatis mapper interfaces and their XML statements, resultMaps, sql/include fragments, namespaces or annotation SQL, navigates typed calls (userMapper.findById), types, properties and OGNL expressions inside the XML, completes statement and sql ids and #{parameters}, and navigates statement calls by name (session.selectList(\"ns.id\")) in ordinary classes."
 description-file = "description.md"
 authors = ["allon2"]
 license = "Apache-2.0"
-change-notes = "0.7.42 — wrap in CDATA: right-click a selected SQL fragment in any editor and pick MyBatis Helper → Wrap in CDATA; the selection is wrapped in <![CDATA[…]]> in place, one undoable change (mapper XML holds SQL with <, <=, && that XML would otherwise read as markup). Re-running on wrapped text does not nest the markers; a selection containing ]]> is refused; a cursor is told to select text first. The plugin now asks for the editor.write capability. 0.7.41 — text blocks no longer crash the plugin: a Java text block (\"\"\"…\"\"\") holding full-width punctuation (。, 「, …) used to kill background indexing with 'exceeded its CPU budget (5000000000 fuel per call)' (issue #6) — the scanners read the block's body as code and an identifier arm decided on the first byte, spun in place on the punctuation, and burned the whole fuel budget. Text blocks are now lexed as one literal through every Java scanner and the member arm enters only on a whole identifier character; annotation SQL in a text block still completes and links its #{} parameters, non-ASCII field names still resolve. 0.7.4 — convert to camelCase and copy: select a column or field (double-click) and right-click; two entries under MyBatis Helper convert the selection to lowerCamelCase (parentDepid) or UpperCamelCase (ParentDepid) and copy it to the clipboard for pasting into a resultMap, entity or service, in every editor. Also: background indexing no longer exhausts the host's navigation budget (runtime-typed call sites no longer publish dead anchors — one project went from 39,012 dead of 72,663 anchors to zero, ending the 'navigation association limit reached' skips), and overloaded methods no longer jump to each other (method arrows resolve through a new XML-only key). 0.7.3 — large files no longer burn the whole CPU budget: the Java/Kotlin scanners (typed-call sites, type/property declarations, call links, indexed call strings) convert offsets to line/column with a single forward walk instead of the SDK's from-scratch scan per item, and block close-lines are back-filled per open block — background indexing over a large service class crashed the plugin with 'exceeded its CPU budget (5000000000 fuel per call)' before. 0.7.2 — typed calls jump straight to the XML: userMapper.findById(id) in a service gets a gutter arrow and Go to Definition on the method name, no detour through Mapper.java (the receiver's declared type in the same file names the interface; Java and Kotlin). Also: type, property and OGNL navigation inside the mapper XML — resultType/type/ofType/javaType jump to the class, property= jumps to its field or getter, association/collection select= jumps to the other statement, and the first identifier of an if test / foreach collection jumps to the parameter's property. A namespace split over several XMLs (mapper/ + mapper/extend/) resolves whole: interface methods get arrows into both files, each pointing at the file that really defines the id. 0.7.1 — Kotlin mapper interfaces: gutter arrows and Go to Definition now work when the interface is written in Kotlin, both in the editor and from the background index. 0.7.0 — Search Everywhere: type `namespace.id` in the search box to jump straight to the statement in the mapper XML; bare ids match by prefix across namespaces, a trailing dot lists a namespace's statements. 0.6.1 — bilingual (English + Simplified Chinese) Markdown description and release notes. 0.6.0 — background full-project indexing: every mapper XML, mapper interface and statement call gets its gutter arrow and Go to Definition from the host's index."
+change-notes = "0.7.43 — arrows come back sooner after an IDE start: a failed or cancelled namespace search (the host's file index still building) is an uncertain miss and is not cached — the next editor call retries at once, so a mapper interface opened right after the start gets its arrows as soon as the host can answer, instead of 30 seconds of cached 'no'; a truly proven miss is cached 8 seconds instead of 30, and a mapper XML created or changed drops the project's cached misses immediately. Opening the mapper XML fixes the Java side immediately: the XML just parsed records its namespace in the index (merged into the existing entry, persisted), so the Java mapper that missed it earlier gets its arrows without any lookup — issue #7's own workaround, made automatic. Namespace lookups write to the IDE log at debug level, so a 'no arrows' report is a log grep away. 0.7.42 — generate XML statement: on a mapper interface's method whose statement no XML defines, Alt+Enter (Show Context Actions) offers Generate XML statement — the skeleton (resultType/parameterType and #{} placeholders read off the signature) is appended to the namespace's XML before </mapper> at the file's own indentation, or a fresh src/main/resources/mapper/<Interface>.xml is created with the DOCTYPE, the namespace and every missing method's statement, and opened; one undoable workspace edit fills all missing methods (Java interfaces; Kotlin follows). Also: the new Ctrl+Click target setting (definitionTarget) — xml (the default, as before) jumps straight to the XML statement, java keeps the IDE's declaration jump on Ctrl+Click and moves the XML statement to Go to Implementation (Ctrl+Alt+Click), with the XML side's statement id jumping back to the mapper method; gutter arrows point at the XML in both modes. 0.7.42 — wrap in CDATA: right-click a selected SQL fragment in any editor and pick MyBatis Helper → Wrap in CDATA; the selection is wrapped in <![CDATA[…]]> in place, one undoable change (mapper XML holds SQL with <, <=, && that XML would otherwise read as markup). Re-running on wrapped text does not nest the markers; a selection containing ]]> is refused; a cursor is told to select text first. The plugin now asks for the editor.write capability. 0.7.41 — text blocks no longer crash the plugin: a Java text block (\"\"\"…\"\"\") holding full-width punctuation (。, 「, …) used to kill background indexing with 'exceeded its CPU budget (5000000000 fuel per call)' (issue #6) — the scanners read the block's body as code and an identifier arm decided on the first byte, spun in place on the punctuation, and burned the whole fuel budget. Text blocks are now lexed as one literal through every Java scanner and the member arm enters only on a whole identifier character; annotation SQL in a text block still completes and links its #{} parameters, non-ASCII field names still resolve. 0.7.4 — convert to camelCase and copy: select a column or field (double-click) and right-click; two entries under MyBatis Helper convert the selection to lowerCamelCase (parentDepid) or UpperCamelCase (ParentDepid) and copy it to the clipboard for pasting into a resultMap, entity or service, in every editor. Also: background indexing no longer exhausts the host's navigation budget (runtime-typed call sites no longer publish dead anchors — one project went from 39,012 dead of 72,663 anchors to zero, ending the 'navigation association limit reached' skips), and overloaded methods no longer jump to each other (method arrows resolve through a new XML-only key). 0.7.3 — large files no longer burn the whole CPU budget: the Java/Kotlin scanners (typed-call sites, type/property declarations, call links, indexed call strings) convert offsets to line/column with a single forward walk instead of the SDK's from-scratch scan per item, and block close-lines are back-filled per open block — background indexing over a large service class crashed the plugin with 'exceeded its CPU budget (5000000000 fuel per call)' before. 0.7.2 — typed calls jump straight to the XML: userMapper.findById(id) in a service gets a gutter arrow and Go to Definition on the method name, no detour through Mapper.java (the receiver's declared type in the same file names the interface; Java and Kotlin). Also: type, property and OGNL navigation inside the mapper XML — resultType/type/ofType/javaType jump to the class, property= jumps to its field or getter, association/collection select= jumps to the other statement, and the first identifier of an if test / foreach collection jumps to the parameter's property. A namespace split over several XMLs (mapper/ + mapper/extend/) resolves whole: interface methods get arrows into both files, each pointing at the file that really defines the id. 0.7.1 — Kotlin mapper interfaces: gutter arrows and Go to Definition now work when the interface is written in Kotlin, both in the editor and from the background index. 0.7.0 — Search Everywhere: type `namespace.id` in the search box to jump straight to the statement in the mapper XML; bare ids match by prefix across namespaces, a trailing dot lists a namespace's statements. 0.6.1 — bilingual (English + Simplified Chinese) Markdown description and release notes. 0.6.0 — background full-project indexing: every mapper XML, mapper interface and statement call gets its gutter arrow and Go to Definition from the host's index."
 change-notes-file = "CHANGELOG.md"
 categories = ["frameworks"]
-engines.openidea = "^1.18"
+engines.openidea = "^1.26"
 wasm = "dist/plugin.wasm"
 activation = ["on-command:*"]
 
@@ -16,14 +16,23 @@ activation = ["on-command:*"]
 required = ["project.read", "editor.read", "editor.write", "events", "storage", "clipboard"]
 
 [[contributes.providers]]
-kinds = ["definition", "line-markers", "completion"]
+kinds = ["definition", "line-markers", "completion", "implementation"]
 languages = ["java", "xml"]
 
 # Kotlin mapper interfaces: gutter arrows and Go to Definition, as for Java
 # (no completion — that reads Java-only shapes such as `@ResultMap(`).
 [[contributes.providers]]
-kinds = ["definition", "line-markers"]
+kinds = ["definition", "line-markers", "implementation"]
 languages = ["kotlin"]
+
+# Alt+Enter on a mapper interface's method without an XML statement:
+# *Generate XML statement* (and *Create mapper XML* when the namespace has no
+# file at all). Java only — the Kotlin generator follows the same template
+# later. The actions resolve on pick and apply as one undoable workspace edit;
+# `file_actions` (registered from the same plugin) creates the file.
+[[contributes.providers]]
+kinds = ["code-actions"]
+languages = ["java"]
 
 # Background full-project indexing: the host scans every XML, Java and Kotlin
 # file in cancellable batches, the plugin answers once per document with the
@@ -41,15 +50,16 @@ extensions = ["xml", "java", "kt"]
 id = "statements"
 title = "MyBatis Statements"
 
-# Right-click a selected column/field in the editor (SQL, Java, Kotlin…):
-# two entries convert the selection (PARENT_DEPID, parent_depid,
-# ParentDeptId) to lowerCamelCase (parentDepid) or UpperCamelCase
-# (ParentDepid) and copy it to the clipboard, for pasting into a resultMap,
-# entity or service. Both live under one submenu. No `when`: the commands'
-# `when` is evaluated at menu-render time, when the open menu itself holds
-# focus and `editorFocus` is already false — the items would show greyed
-# out; and `editor.context` only exists in editors anyway. A run without a
-# selection answers with a notification.
+# Right-click a selected column/field in the editor: two entries convert the
+# selection (PARENT_DEPID, parent_depid, ParentDeptId) to lowerCamelCase
+# (parentDepid) or UpperCamelCase (ParentDepid) and copy it to the clipboard,
+# for pasting into a resultMap, entity or service. Both live under one
+# submenu. The menu entries' `when` reads the editor's language at
+# menu-render time and shows the submenu only in XML mapper files — issue
+# feedback: the entries noise up every other file's menu (`editorFocus` is
+# not usable here: at render time the open menu itself holds focus and it is
+# already false, which would grey the items out; `editorLangId` has no such
+# problem). A run without a selection answers with a notification.
 [[contributes.commands]]
 id = "camel.copy"
 title = "Convert to camelCase and Copy"
@@ -64,16 +74,18 @@ category = "MyBatis Helper"
 menu = "editor.context"
 command = "camel.copy"
 submenu = "MyBatis Helper"
+when = "editorLangId == xml"
 
 [[contributes.menus]]
 menu = "editor.context"
 command = "camel.copy.upper"
 submenu = "MyBatis Helper"
+when = "editorLangId == xml"
 
 # Right-click a selected SQL fragment in the editor: the selection is wrapped
 # in `<![CDATA[…]]>` in place (one undoable change) — MyBatis mapper XML
 # holds SQL with `<`, `<=`, `&&` that XML would otherwise read as markup.
-# The same submenu as the camel-case entries.
+# The same submenu as the camel-case entries, XML only (see above).
 [[contributes.commands]]
 id = "cdata.wrap"
 title = "Wrap in CDATA"
@@ -83,7 +95,9 @@ category = "MyBatis Helper"
 menu = "editor.context"
 command = "cdata.wrap"
 submenu = "MyBatis Helper"
+when = "editorLangId == xml"
 
 [contributes.settings]
 title = "MyBatis Helper"
 schema = "settings.schema.json"
+

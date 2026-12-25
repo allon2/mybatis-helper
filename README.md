@@ -17,19 +17,20 @@
 ## 功能
 
 - **Mapper ↔ XML 双向跳转** — mapper 接口(`com.acme.UserMapper`)与 `<mapper namespace="com.acme.UserMapper">` 的 XML 互相指向:命名空间、方法、语句 id 上都有行号槽箭头和 Go to Definition。接口可以用 Java 或 Kotlin 编写。
-- **类型化调用直达 XML** — Service 里写 `userMapper.findById(id)` 时,方法名直接跳到 XML 语句的 `id`(行号槽箭头 + Go to Definition),与 MybatisX 相同、不必绕道 `Mapper.java`。接收者的声明类型写在同一文件里(字段、参数或局部变量),Java 与 Kotlin 都支持。
+- **Alt+Enter 生成 XML 语句** — mapper 方法没有对应 XML 语句时,光标放在方法上按 Alt+Enter(显示上下文操作),选择 *Generate XML statement*:语句骨架追加到 namespace 解析到的 XML(`</mapper>` 之前,按文件自身缩进);namespace 连文件都没有时新建标准布局的 `src/main/resources/mapper/<接口名>.xml`(DOCTYPE + namespace + 全部缺失方法的语句)并打开。`resultType`/`parameterType` 与 `#{…}` 占位符按方法签名生成(`int insert(…)` 仍是 `<insert>`,单参数 insert 带 `parameterType`,点分类型取简单名)。一次操作补齐全部缺失方法,一个可撤销的 workspace edit。本版支持 Java 接口,Kotlin 随后。
+- **类型化调用直达 XML** — Service 里写 `userMapper.findById(id)` 时,方法名直接跳到 XML 语句的 `id`(行号槽箭头 + Go to Definition),与 MybatisX 相同、不必绕道 `Mapper.java`。接收者的声明类型写在同一文件里(字段、参数或局部变量),Java 与 Kotlin 都支持。更习惯 IDE 原生行为?设置里的 *Ctrl+Click target*(`definitionTarget`)可切换:选 `java` 后 Ctrl+点击跳 mapper 方法声明,XML 语句放到 Go to Implementation(`Ctrl+Alt+点击`)上,XML 侧的语句 id 用 Ctrl+Alt+点击跳回 mapper 方法。两种模式下行号槽箭头都指向 XML 语句。
 - **XML 内部跳转** — `resultType`/`parameterType`/`type`/`javaType`/`ofType` 跳到 Java 类,`property="…"` 跳到字段或 getter,`<association select>`/`<collection select>` 跳到另一条语句,OGNL 表达式的首个标识符(`<if test>`、`<foreach collection>`)跳到参数的属性。JDK/运行时类(`java.util.HashMap`)在项目里没有源码,不产生链接。
 - **结果映射** — `@ResultMap` 跳到 `@Results(id)` 或 XML `<resultMap>`;XML 里的 `resultMap=` / `extends` 也能跳。
 - **sql 片段** — `<include refid="…">` 跳到 `<sql id>`,并支持 refid 补全。
 - **注解 SQL** — `@Select` / `@Insert` / `@Update` / `@Delete` 里的 `#{…}` / `${…}` 跳到 `@Param` / 方法参数并支持补全;纯注解 mapper 不需要 XML。
 - **按名调用语句** — 普通类里按名调用语句(如 `getSqlSession().selectList("com.acme.UserMapper.findById", params)`),字符串字面量跳到 XML 语句的 `id` 并显示行号槽箭头。调用的方法名和接收者类可在设置中配置。
 - **搜索框定位语句** — 在搜索框输入 `命名空间.id`(如 `com.acme.UserMapper.findById`),直接跳到该语句在 mapper XML 中的位置。插件提供独立的 **MyBatis Statements** 标签页;只输 id(`findById`)时按前缀匹配项目里的各个命名空间,命名空间后加一个点则列出它的全部语句。
-- **转换为驼峰并复制** — 在编辑器里选中一个列名或字段(双击即可选中)后右键,*MyBatis 助手* 子菜单里有两项:**转换为小驼峰并复制**(`PARENT_DEPID` → `parentDepid`)和**转换为大驼峰并复制**(`ParentDepid`),结果进剪贴板,可直接粘贴进 resultMap、实体类或 Service。选中文本按下划线、点号、空格和驼峰大写切词,混入的引号等杂散分隔符会被丢弃;所有编辑器都可用(mapper XML 里的 SQL、Java、Kotlin…)。
-- **包裹为 CDATA** — 在编辑器里选中一段 SQL(常含 `<`、`<=`、`&&` 等 XML 会当作标记的字符)后右键,*MyBatis 助手 → 包裹为 CDATA*:选区原位包上 `<![CDATA[…]]>`,一次可撤销的编辑。对已包裹的文本再跑一次不会嵌套定界符;含 `]]>` 的选区(CDATA 段无法容纳该序列)会被拒绝并提示;只有光标没有选区时会提示先选中文字;多个选区只包裹右键所在的那一个。所有编辑器都可用。
-- **后台全量索引** — 项目里的每个 mapper XML、mapper 接口和语句调用字符串都由宿主的 document indexers 在后台建立索引,跳转直接从内存图返回,不再等待交互式调用;编辑器会显示索引进度。
+- **转换为驼峰并复制** — 在 mapper XML 里选中一个列名或字段(双击即可选中)后右键,*MyBatis 助手* 子菜单里有两项:**转换为小驼峰并复制**(`PARENT_DEPID` → `parentDepid`)和**转换为大驼峰并复制**(`ParentDepid`),结果进剪贴板,可直接粘贴进 resultMap、实体类或 Service。选中文本按下划线、点号、空格和驼峰大写切词,混入的引号等杂散分隔符会被丢弃;右键菜单条目只在 XML 文件里出现(其他文件可用 Find Action 运行命令)。
+- **包裹为 CDATA** — 在 mapper XML 里选中一段 SQL(常含 `<`、`<=`、`&&` 等 XML 会当作标记的字符)后右键,*MyBatis 助手 → 包裹为 CDATA*:选区原位包上 `<![CDATA[…]]>`,一次可撤销的编辑。对已包裹的文本再跑一次不会嵌套定界符;含 `]]>` 的选区(CDATA 段无法容纳该序列)会被拒绝并提示;只有光标没有选区时会提示先选中文字;多个选区只包裹右键所在的那一个。右键菜单条目只在 XML 文件里出现。
+- **后台全量索引** — 项目里的每个 mapper XML、mapper 接口和语句调用字符串都由宿主的 document indexers 在后台建立索引,跳转直接从内存图返回,不再等待交互式调用;编辑器会显示索引进度。索引完成前打开的 mapper 接口由交互式兜底解析:失败的查找(宿主索引未就绪)不入缓存、下次调用立即重试,打开过的 mapper XML 会把自身登记进索引供 Java 侧直接命中。
 - **跨模块查找** — 工作区里 mapper XML 与调用方不在同一模块根目录时,插件会在其他打开的项目中继续查找(优先按文件名,再按 `namespace` 搜索),后台扫描可随时取消。
 - **一个命名空间多个 XML** — 命名空间拆成 `mapper/Foo.xml` 加手写的 `mapper/extend/Foo.xml`(generator 的常见落地方式)时按整体解析:接口方法在两个文件里都有箭头,语句调用与搜索框定位也覆盖全部文件。
-- **索引持久化** — 命名空间→XML 的索引在切换项目或 IDE 正常退出时写入插件存储,下次启动直接恢复;每次使用前会重新读取 XML 校验,文件移动或删除会自动失效。
+- **索引持久化** — 命名空间→XML 的索引在切换项目或 IDE 正常退出时写入插件存储,下次启动直接恢复;每次使用前会重新读取 XML 校验,文件移动或删除会自动失效;查实的"没有"只缓存 8 秒,XML 新建或变更立即清除。
 
 ## 安装
 
@@ -53,11 +54,13 @@ openidea-plugin link .
 |---|---|---|
 | `callMethods` | `selectList`、`selectMap`、`selectOne`、`select`、`insert`、`update`、`delete` | 首个字符串参数被当作语句引用的方法名 |
 | `callClasses` | `SqlSessionTemplate`、`SqlSession`、`SqlSessionFactory` | 调用所在接收者需匹配的类(或简单名);清空列表则仅按方法名匹配任意接收者 |
+| `definitionTarget` | `xml` | Ctrl+点击(Go to Definition)在 mapper 方法或类型化调用上的去向:`xml` 直接跳 XML 语句;`java` 跳 mapper 方法声明,XML 语句放到 Go to Implementation(`Ctrl+Alt+点击`)上 |
 
 ## 更新日志(摘要)
 
+- **0.7.43** — IDE 启动后箭头更快恢复(issue #7):失败或被取消的 namespace 查找不入缓存、下次调用立即重试,查实的 miss 缓存缩短到 8 秒,XML 新建/变更立即清缓存;打开 mapper XML 会把自身登记进索引,miss 过的 Java 侧下一次调用即有箭头且随索引持久化;namespace 查找写 debug 日志。基于插件 API 1.26 构建,要求 OpenIDEA 0.1.63+(刷新调用不带 path,Java 侧标签页即时恢复)。
+- **0.7.42** — Alt+Enter 生成 XML 语句:没有对应语句的 mapper 方法上,显示上下文操作提供 *Generate XML statement*,骨架按签名生成追加到 namespace 的 XML(或新建 mapper XML 并打开),一次可撤销的 workspace edit 补齐全部缺失方法(Java 接口,Kotlin 随后);新增 `definitionTarget` 设置,Ctrl+点击可在 XML 语句(默认)与 mapper 方法声明之间切换,另一种跳转走 Ctrl+Alt+点击(Go to Implementation);*MyBatis 助手* 右键子菜单只在 XML 文件里显示;包裹为 CDATA:右键选中的 SQL 片段,原位包上 `<![CDATA[…]]>`(一次可撤销编辑)。
 - **0.7.4** — 转换为驼峰并复制:右键选中的列名/字段,小驼峰或大驼峰进剪贴板(菜单中文界面);后台索引不再耗尽宿主导航预算(运行时类型调用点不再发布死锚点,成员/声明扫描单遍化);重载方法不再互相跳转(行槽箭头走仅 XML 侧的 `xstmt:` key)。
-- **0.7.42** — 包裹为 CDATA:右键选中的 SQL 片段,原位包上 `<![CDATA[…]]>`(一次可撤销编辑);含 `]]>` 的选区被拒绝;0.7.41 修复含全角标点的 Java 文本块导致后台索引耗尽 CPU 预算的崩溃。
 - **0.7.2** — 类型化调用直达 XML:Service 里的 `userMapper.findById(id)` 直接跳到语句 id,不必绕道 Mapper.java;XML 内部跳转:类型(`resultType`/`type`/`ofType`/`javaType`)跳到类,`property=` 跳到字段或 getter,嵌套 `select=` 跳到语句,OGNL 首个标识符跳到参数属性;一个命名空间拆成多个 XML(mapper/ + extend/)时按整体解析。
 - **0.7.1** — Kotlin mapper 接口:接口用 Kotlin 编写时,行号槽箭头与 Go to Definition 同样可用,编辑器内与后台索引均生效。
 - **0.7.0** — 搜索框定位语句:输入 `命名空间.id` 直接跳到 mapper XML 里的语句位置,提供独立的 MyBatis Statements 标签页。

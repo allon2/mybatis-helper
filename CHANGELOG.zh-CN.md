@@ -1,7 +1,17 @@
 # 更新日志
 
+## 0.7.43(未发布)
+
+- **IDE 启动后箭头更快恢复(issue #7)** — IDE 刚启动时宿主的文件索引还在构建,此时打开的 mapper 接口可能随后 30 秒都没有箭头:namespace 查找失败一次("索引未就绪"),失败被当作"确实没有"缓存,窗口期内每次重试都被缓存挡回。现在失败或被取消的 namespace 搜索是*不确定* miss,完全不入缓存——下一次编辑器调用立即重试,宿主能回答的那一刻箭头就出现。真正查实的 miss(搜索正常返回且各处都没有该 namespace)仍缓存,但从 30 秒缩短到 8 秒;mapper XML 新建或变更(git pull、generator)会立即清掉本项目的缓存 miss,不等 TTL 过期。
+- **打开 mapper XML 立刻修好 Java 侧** — 刚打开或解析过的 mapper XML(读出 `namespace`)会把自身登记进 namespace 索引,之前 miss 过该 namespace 的 Java mapper 在下一次编辑器调用就拿到箭头,无需任何查找。登记并入已有条目(拆成 `mapper/` + `mapper/extend/` 的命名空间保留全部文件),且与所有索引条目一样持久化,下次会话开局即有。这正是 issue #7 报告者自己找到的"先打开 XML"工作法,现在变成自动且持久的行为。
+- **查找可诊断** — namespace 查找写入 IDE 日志(debug 级):`namespace … -> N file(s)`、`no mapper XML for … (proven miss…)`、`namespace search failed, will retry: …`,再遇"没有箭头"的报告,拉日志 grep 即可定位,不用猜。
+- **基于插件 API 1.26 构建** — 插件改用 1.26 SDK 构建(engines `^1.26`),要求 OpenIDEA 0.1.63 及以上;打开或新建 mapper XML 后的即时重问走 `project.refresh_line_markers`(API 1.24)且不带 path,让项目里所有 Java/Kotlin 编辑器都重问 provider(带 path 的刷新只会到达显示那个 XML 文件的编辑器,永远到不了拿着旧空答案的 mapper 接口标签页)。老版本宿主直接装不上,而不是装上后静默缺功能。
+
 ## 0.7.42
 
+- **Alt+Enter 生成 XML 语句** — mapper 接口的方法没有对应 XML 语句时,把光标放在方法上按 **Alt+Enter**(显示上下文操作),现在会提供 *Generate XML statement*:语句骨架写入接口 namespace 解析到的 mapper XML(`</mapper>` 之前,按文件自身缩进);namespace 连文件都没有时,新建标准布局的 `src/main/resources/mapper/<接口名>.xml`(DOCTYPE + namespace + 全部缺失方法的语句)并打开。一次生成补齐接口所有缺失的方法,整个过程是一个可撤销的 workspace edit。骨架按方法签名生成:返回非 void 且名字不带写入动词的方法生成 `<select … resultType="…">`;`insert`/`update`/`delete` 按动词落标签(`int insert(…)` 仍是 `<insert>`——返回受影响行数是常态);单参数的 insert 带 `parameterType`;参数逐个变成 `#{…}` 占位符(点分类型取末段简单名,即 MyBatis 别名);无返回值且名字无动词的方法给 `update` 形骨架。本版先支持 Java 接口,Kotlin 随后。
+- **Ctrl+点击目标可配置** — 新增设置 *Ctrl+Click target (Go to Definition)*(`definitionTarget`),选择在 mapper 方法或类型化调用(`userMapper.findById(id)`)上 Ctrl+点击去哪里:`xml`(默认,与之前一致)直接跳 XML 语句;`java` 则让 Ctrl+点击保持 IDE 原生的声明跳转,XML 语句挪到 **Go to Implementation**(`Ctrl+Alt+点击` / `Ctrl+Alt+B`)——XML 一侧的语句 id 用 Ctrl+Alt+点击也能跳回 mapper 方法。两种模式下行号槽箭头都指向 XML 语句,字符串调用(`getSqlSession().selectList("…")`)的跳转也始终跟随 XML。
+- **MyBatis 助手 右键子菜单只在 XML 文件里显示** — 编辑器右键菜单的三个条目(转换为驼峰并复制、转换为大驼峰并复制、包裹为 CDATA)此前出现在所有编辑器里,在 Java/Kotlin/SQL 等几乎用不上 CDATA 包裹或 mapper 驼峰转换的文件里只是噪音(用户反馈)。菜单条目现在带上 `when = "editorLangId == xml"`,宿主在其他语言的编辑器里隐藏整个子菜单。`editorLangId` 在菜单渲染时求值,读的是编辑器的语言——不像 `editorFocus`:打开的菜单自身持有焦点,菜单显示期间它恒为 false(此前条目因此不带 `when`)。命令本身仍可从 Find Action 或快捷键在任何文件里运行。
 - **CDATA 包裹** — 在任意编辑器里选中一段 SQL 后右键,选 *MyBatis 助手 → 包裹为 CDATA*:选区会在原位包上 `<![CDATA[…]]>`,一次可撤销的编辑。mapper XML 里的 SQL 常含 `<`、`<=`、`&&`,XML 会把它们当标记解析;现在一次右键即可转义。对已包裹的文本再跑一次不会嵌套定界符;含 `]]>` 的选区(XML 的 CDATA 段无法容纳该序列)会被拒绝并提示;只有光标没有选区时会提示先选中文字;多个选区只包裹右键所在的那一个。插件由此新增 `editor.write` 能力(该命令会编辑文档;驼峰转换命令仍然只读取和复制)。
 
 ## 0.7.41

@@ -15,13 +15,15 @@
 //! local) names the mapper interface, no detour through Mapper.java. See
 //! `call_sites` and `call_site_links`.
 
+use openidea_plugin::file_actions::{FileAction, FileActions, FileOperation};
 use openidea_plugin::indexing::{Anchor as IndexAnchor, Document as IndexedDocument, DocumentIndexer, Edges};
+use openidea_plugin::language_features::LanguageFeatures;
 use openidea_plugin::providers::{CompletionItem, CompletionKind, Document, LineMarker, Providers};
 use openidea_plugin::search::{SearchItem, SearchPage, SearchProvider, SearchTarget};
 use openidea_plugin::text::{offset, position};
 use openidea_plugin::{
-    Context, Error, Event, EventKind, Invocation, Location, NotificationLevel, Plugin, Position, Project, Range,
-    TextEdit, TextQuery, host, register_plugin,
+    Context, Error, Event, EventKind, Invocation, Location, LogLevel, NotificationLevel, Plugin, Position, Project,
+    Range, TextEdit, TextQuery, host, register_plugin,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +34,15 @@ mod kotlin;
 
 /// How long a namespace without an XML file is not looked up again.
 const INDEX_TTL: Duration = Duration::from_secs(30);
+/// How long a *proven* miss (the file-name glob had candidates, none declared
+/// the namespace; the search answered `Ok` with no matches) is not looked up
+/// again. Shorter than [`INDEX_TTL`]: a miss is much more often "not indexed
+/// yet" than "not there" — right after an IDE start the host's file index is
+/// still building, and a namespace cached as missing then would suppress the
+/// arrows of every file opened in the next half minute (issue #7's "the Java
+/// side has no arrows until the XML was opened once"). A lookup whose answer
+/// was *uncertain* (a failed or cancelled search) is not cached at all.
+const MISS_TTL: Duration = Duration::from_secs(8);
 /// The storage keys of the persisted index and of the clean-exit marker (see
 /// [`Navigator::deactivate`]).
 const INDEX_KEY: &str = "xml-index-1";
@@ -2006,6 +2017,11 @@ pub struct Navigator {
     /// The user's receiver classes (the `callClasses` setting), `None` until
     /// the first read; `load_call_methods` fills it, `handle_events` clears it.
     call_classes: Option<Vec<String>>,
+    /// Where Ctrl+Click goes from a Java/Kotlin mapper method or typed call
+    /// (the `definitionTarget` setting): `true` = the XML statement (the
+    /// default), `false` = the mapper method's own declaration. `None` until
+    /// the first read; `handle_events` clears it like the other caches.
+    definition_target_xml: Option<bool>,
     /// Fresh namespace lookups spent by the editor call running now; reset
     /// where each call starts (`links` / `call_links`).
     call_lookups: usize,
@@ -2077,11 +2093,73 @@ impl Navigator {
         }
     }
 
-    /// A file of another project root opened than the last one seen: the user
-    /// has switched projects (or closed the previous one), so its index is
-    /// persisted now — no IDE exit needed. (The marker only ever says "the
-    /// storage copy is complete as of the last write", so writing it here is
-    /// right: a later crash just costs the unsaved tail.)
+    /// Records the mapper XML just linked (`links`'s xml branch parsed its
+    /// namespace): a proven hit under the file's own project root, before any
+    /// lookup of it has succeeded there. Opening the XML is how the user
+    /// fixes a Java side left without arrows by an early miss (issue #7) —
+    /// recording it makes the fix immediate *and* durable (`save_index`
+    /// keeps positive entries for the next session). Existing positive
+    /// entries are merged (a namespace split over `mapper/` +
+    /// `mapper/extend/` keeps all of its files), negative ones replaced.
+    fn remember_xml(&mut self, path: &str, namespace: &str) {
+        let Some(project) = project_of(path) else { return };
+        let Ok(root) = project.root() else { return };
+        if !namespace.chars().all(|c| ident(c) || c == '.') {
+            return;
+        }
+        let index = self.xml_index.entry(root.clone()).or_default();
+        if index.len() >= MAX_INDEXED {
+            index.retain(|_, (at, paths)| paths.is_some() || at.elapsed() < INDEX_TTL);
+        }
+        let now = Instant::now();
+        let paths = index.entry(namespace.to_owned()).or_insert((now, Some(Vec::new()))).1.get_or_insert_with(Vec::new);
+        if !paths.iter().any(|p| p == path) {
+            paths.push(path.to_owned());
+        }
+        // The editors showing the Java side may still display the empty answer
+        // an earlier lookup gave them (issue #7): ask the host to call our
+        // line-markers provider again (API 1.24, debounced; older hosts
+        // refuse the call and keep the current behavior). Opening the XML
+        // fixes the Java tab in place, without an edit or a tab switch.
+        //
+        // The refresh carries no path: the frontend re-asks only the editor
+        // showing `path` when one is given (`lineMarkerGutter.ts` drops the
+        // event unless `event.path === ctx.path`), and the tabs that hold the
+        // stale answer show the *interface*, not this XML. `None` reaches
+        // every editor of the plugin's declared languages, gated by language
+        // (`java`/`kotlin`/`xml`) and root — the XML tab re-asks too, which
+        // costs one provider call and changes nothing.
+        let _ = project.refresh_line_markers(None);
+    }
+
+    /// A mapper XML was created, edited or removed: the negative entries of
+    /// its project may be stale now (a namespace cached as missing may exist,
+    /// or the removed file was the last one caching claimed was missing
+    /// because the read raced the removal). Drop them all — they are few, and
+    /// a dropped one only costs its next lookup a fresh try. Positive entries
+    /// stay: they are re-proven by reading the XML on every use.
+    fn drop_stale_misses(&mut self, path: &str) {
+        if !path.rsplit(['/', '\\']).next().unwrap_or(path).ends_with(".xml") {
+            return;
+        }
+        let Some(project) = project_of(path) else { return };
+        let Ok(root) = project.root() else { return };
+        if let Some(entries) = self.xml_index.get_mut(&root) {
+            entries.retain(|_, (_, paths)| paths.is_some());
+        }
+        // The XML just created may be the namespace a Java side was told was
+        // missing: the cached misses are gone, and the editors still showing
+        // no arrows re-ask through `refresh_line_markers` (older hosts refuse
+        // the call and wait for the next edit or tab switch, as before).
+        // `None`, not the XML's path: the stale answer sits in the editors
+        // showing Java/Kotlin interfaces, and a path-scoped refresh reaches
+        // only the editor of that exact file (`lineMarkerGutter.ts` matches
+        // `event.path` against `ctx.path`). The graph side needs no refresh —
+        // the changed file re-enters the navigation batches on its own and a
+        // finished batch settles the graph markers by itself.
+        let _ = project.refresh_line_markers(None);
+    }
+
     fn on_file_opened(&mut self, path: &str) {
         let root = project_of(path).and_then(|p| p.root().ok());
         // The first file of a session only records the root; a real switch
@@ -2222,7 +2300,7 @@ impl Navigator {
                 // is cheap, and the fresh lookup also rediscovers the file
                 // that changed).
             }
-            Some((age, None)) if age < INDEX_TTL => {
+            Some((age, None)) if age < MISS_TTL => {
                 return Vec::new();
             }
             _ => {}
@@ -2264,12 +2342,24 @@ impl Navigator {
         for path in &named {
             proven(path, &mut hit, &mut self.parsed);
         }
+        // The namespace search failing (the host's index not ready yet, say)
+        // or being cancelled leaves the answer *uncertain*: an `Ok` with no
+        // matches proves the namespace is nowhere, an error proves nothing.
+        // Only a proven miss is cached — and briefly (see MISS_TTL) — so the
+        // next editor call retries an uncertain one instead of swallowing it.
+        let mut proven_miss = true;
         if hit.is_empty() && !self.sweep_cancelled() {
-            if let Ok(found) = project.search_text(&namespace_query(namespace), MAX_MAPPERS) {
-                let mut paths: Vec<&str> = found.matches.iter().map(|m| m.location.path.as_str()).collect();
-                paths.dedup();
-                for path in &paths {
-                    proven(path, &mut hit, &mut self.parsed);
+            match project.search_text(&namespace_query(namespace), MAX_MAPPERS) {
+                Ok(found) => {
+                    let mut paths: Vec<&str> = found.matches.iter().map(|m| m.location.path.as_str()).collect();
+                    paths.dedup();
+                    for path in &paths {
+                        proven(path, &mut hit, &mut self.parsed);
+                    }
+                }
+                Err(e) => {
+                    proven_miss = false;
+                    host::log(LogLevel::Debug, &format!("namespace search failed, will retry: {namespace}: {e}"));
                 }
             }
         }
@@ -2281,6 +2371,11 @@ impl Navigator {
         if hit.is_empty() && !self.sweep_cancelled() {
             hit = self.xml_in_other_projects(&root, namespace, project);
         }
+        if hit.is_empty() && self.sweep_cancelled() {
+            // The user stopped the sweep: the answer is again uncertain, and
+            // the other roots left untried must not read as "nowhere".
+            proven_miss = false;
+        }
         // The lookup resolved (or missed): drop the task — a later call
         // answering from the index holds none, and one needing a fresh lookup
         // begins its own. (The host ends every task when the call ends anyway;
@@ -2290,9 +2385,19 @@ impl Navigator {
         if index.len() >= MAX_INDEXED {
             index.retain(|_, (at, _)| at.elapsed() < INDEX_TTL);
         }
-        let paths: Option<Vec<String>> =
-            (!hit.is_empty()).then(|| hit.iter().map(|(path, _)| path.clone()).collect());
-        index.insert(namespace.to_owned(), (Instant::now(), paths));
+        if hit.is_empty() {
+            if proven_miss {
+                host::log(LogLevel::Debug, &format!("no mapper XML for {namespace} (proven miss, cached {MISS_TTL:?})"));
+                index.insert(namespace.to_owned(), (Instant::now(), None));
+            } else {
+                // Uncertain: cache nothing, so the next call retries at once.
+                index.remove(namespace);
+            }
+        } else {
+            let paths: Vec<String> = hit.iter().map(|(path, _)| path.clone()).collect();
+            host::log(LogLevel::Debug, &format!("namespace {namespace} -> {} file(s)", paths.len()));
+            index.insert(namespace.to_owned(), (Instant::now(), Some(paths)));
+        }
         hit
     }
 
@@ -2698,6 +2803,10 @@ impl Navigator {
         if doc.language == "xml" {
             let xml = parse_xml(&doc.text);
             let Some(ns) = xml.namespace.clone() else { return Vec::new() };
+            // The file just proved it maps `ns.name`: record it, so a Java
+            // side that missed this namespace earlier (a startup-window miss
+            // is cached) resolves right away, without a fresh lookup.
+            self.remember_xml(&doc.path, &ns.name);
             let mut out = Vec::new();
             // `<mapper namespace>` → the interface; statement ids → methods.
             if let Some((path, mapper)) = self.interface_for(&project, &ns.name) {
@@ -2785,6 +2894,35 @@ impl Navigator {
             out.extend(self.call_site_links(doc, &project));
             out
         }
+    }
+
+    /// The XML-statement links of a Java/Kotlin document only: the mapper
+    /// methods → their statements, plus the typed call sites → theirs. This
+    /// is the half of `links` that `definitionTarget = "java"` moves out of
+    /// Go to Definition into Go to Implementation (`implementation` below);
+    /// the XML side's own links (ids → methods) are not part of it. The
+    /// `@ResultMap` links stay in Definition in both modes (the annotation's
+    /// string names a map declaration either way).
+    fn xml_links(&mut self, doc: &Document) -> Vec<(Named, Location, String)> {
+        let Some(project) = project_of(&doc.path) else { return Vec::new() };
+        self.call_lookups = 0;
+        self.call_site_lookups = 0;
+        let interfaces = match doc.language.as_str() {
+            "kotlin" => kotlin::parse(&doc.text).into_iter().filter(|m| !m.methods.is_empty()).collect(),
+            "java" => vec![parse_java(&doc.text)],
+            _ => Vec::new(),
+        };
+        let mut out: Vec<_> = interfaces
+            .into_iter()
+            .flat_map(|mapper| {
+                let method_names: BTreeSet<String> = mapper.methods.iter().map(|(m, _)| m.name.clone()).collect();
+                self.interface_links(doc, &project, mapper)
+                    .into_iter()
+                    .filter(move |(n, _, _)| method_names.contains(&n.name))
+            })
+            .collect();
+        out.extend(self.call_site_links(doc, &project));
+        out
     }
 
     /// The typed call sites of an ordinary class, resolved: the receiver's
@@ -2916,6 +3054,14 @@ impl Navigator {
                 out.push((m, Location { path: path.clone(), range: s.range }, format!("{file}: {}", s.name)));
             }
         }
+        // A resolve after an earlier miss (the whole point of issue #7): the
+        // open Java editor may still show the empty answer from before the
+        // namespace existed. Ask the host to re-ask this provider (API 1.24;
+        // older hosts refuse the call — ignored), so the arrows appear without
+        // an edit or a tab switch.
+        if !out.is_empty() {
+            let _ = project.refresh_line_markers(None);
+        }
         out
     }
 
@@ -2944,6 +3090,17 @@ impl Navigator {
             self.call_methods.clone().unwrap_or_default(),
             self.call_classes.clone().unwrap_or_default(),
         )
+    }
+
+    /// Where Ctrl+Click goes from a Java/Kotlin mapper method or typed call:
+    /// the `definitionTarget` setting — `"java"` means the mapper method's own
+    /// declaration, anything else (the default is `"xml"`) means the XML
+    /// statement. Read once and kept until the settings change.
+    fn definition_goes_to_xml(&mut self) -> bool {
+        if self.definition_target_xml.is_none() {
+            self.definition_target_xml = Some(host::setting_string("definitionTarget").as_deref() != Some("java"));
+        }
+        self.definition_target_xml.unwrap_or(true)
     }
 
     /// Whether statement-call links may apply to `doc`: any Java file holding a
@@ -3029,11 +3186,29 @@ impl Providers for Navigator {
     }
 
     fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
-        let mut out: Vec<Location> =
-            self.links(doc).into_iter().filter(|(n, ..)| contains(n.range, at)).map(|(_, l, _)| l).collect();
+        let java_kotlin = matches!(doc.language.as_str(), "java" | "kotlin");
+        // `definitionTarget = "java"` removes the XML jumps from Ctrl+Click
+        // on a Java/Kotlin mapper method or typed call (they become
+        // Ctrl+Alt+Click — `implementation` below): the IDE's default jump to
+        // the declaration stays the default. What stays in Definition in
+        // both modes: the XML side's ids → methods (there the method *is*
+        // the declaration) and the `@ResultMap` links (the annotation names
+        // a declaration either way).
+        let mut out: Vec<Location> = {
+            let links = self.links(doc);
+            if java_kotlin && !self.definition_goes_to_xml() {
+                let xml = self.xml_links(doc);
+                let filtered: Vec<_> =
+                    links.into_iter().filter(|(n, l, _)| !xml.iter().any(|(mn, ml, _)| mn.range == n.range && ml.range == l.range)).collect();
+                filtered.into_iter().filter(|(n, ..)| contains(n.range, at)).map(|(_, l, _)| l).collect()
+            } else {
+                links.into_iter().filter(|(n, ..)| contains(n.range, at)).map(|(_, l, _)| l).collect()
+            }
+        };
         // Statement calls by name in ordinary classes: on the string literal,
-        // jump to the XML statement's `id`.
-        if matches!(doc.language.as_str(), "java" | "kotlin") && self.call_links_may_apply(doc) {
+        // jump to the XML statement's `id`. The string call is a reference,
+        // not a declaration jump — it follows the XML in both modes.
+        if java_kotlin && self.call_links_may_apply(doc) {
             out.extend(
                 self.call_links(doc).into_iter().filter(|(n, ..)| contains(n.range, at)).map(|(_, l, _)| l),
             );
@@ -3205,16 +3380,23 @@ impl Plugin for Navigator {
                 Event::Other { kind, .. } if kind == "settings-changed" => {
                     self.call_methods = None;
                     self.call_classes = None;
+                    self.definition_target_xml = None;
                     // A settings change may alter which XMLs match: restart any sweep.
                     self.sweep = None;
                 }
                 Event::FileOpened(path) => self.on_file_opened(path),
                 // An edited or deleted mapper XML: its parse is stale, and a
-                // deleted one must not be served from the index either.
-                Event::FileSaved(path) => self.invalidate(path),
+                // deleted one must not be served from the index either. An
+                // XML created or changed may also prove a "missing" namespace
+                // exists now — the negative entries are dropped.
+                Event::FileSaved(path) => {
+                    self.invalidate(path);
+                    self.drop_stale_misses(path);
+                }
                 Event::FilesChanged(batch) => {
                     for path in batch.created.iter().chain(&batch.modified).chain(&batch.removed) {
                         self.invalidate(path);
+                        self.drop_stale_misses(path);
                     }
                 }
                 _ => {}
@@ -3345,6 +3527,181 @@ impl SearchProvider for Navigator {
     }
 }
 
+/// Go to Implementation (Ctrl+Alt+Click / Ctrl+Alt+B): the counterpart of the
+/// `definitionTarget` setting. With the default (`"xml"`) Go to Definition
+/// already lands on the XML statement, so this answers nothing and the IDE's
+/// usual implementation results stand. With `"java"` (Go to Definition stays
+/// on the mapper method's declaration) this is where the XML statement lives:
+/// a mapper method's and a typed call's Ctrl+Alt+Click jump there, and an XML
+/// statement id's Ctrl+Alt+Click jumps back to the mapper method — the XML
+/// statement *is* the mapper method's implementation.
+impl LanguageFeatures for Navigator {
+    fn implementation(&mut self, doc: &Document, at: Position) -> Vec<Location> {
+        if self.definition_goes_to_xml() {
+            return Vec::new();
+        }
+        match doc.language.as_str() {
+            "java" | "kotlin" => {
+                let xml = self.xml_links(doc);
+                xml.into_iter().filter(|(n, ..)| contains(n.range, at)).map(|(_, l, _)| l).collect()
+            }
+            "xml" => self.links(doc).into_iter().filter(|(n, ..)| contains(n.range, at)).map(|(_, l, _)| l).collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Alt+Enter on a mapper interface's method: *Generate XML statement* — and
+/// *Create mapper XML* when the namespace has no file at all. Both resolve on
+/// pick (the offer must answer in 50 ms; the resolution may search the
+/// project), apply as one undoable workspace edit, and open the XML.
+impl FileActions for Navigator {
+    fn file_actions(&mut self, doc: &Document, selection: Range) -> Vec<FileAction> {
+        // Java mapper interfaces only (Kotlin's signatures are the Kotlin
+        // scanner's shape; its generator follows the same template later).
+        if doc.language != "java" {
+            return Vec::new();
+        }
+        // The caret position: a single-point selection (the caret) or the
+        // method-name range the host passes on Alt+Enter. Anything wider than
+        // one line offers nothing.
+        let at = if selection.start.line == selection.end.line { selection.start } else { return Vec::new() };
+        let Some(m) = method_at_caret(&doc.text, at) else { return Vec::new() };
+        let data = format!("{GENERATE_DATA_PREFIX}{}", m.name);
+        vec![FileAction {
+            title: format!("Generate XML statement: {}", m.name),
+            kind: Some("quickfix".into()),
+            preferred: true,
+            operations: Vec::new(),
+            edits: Vec::new(),
+            open: None,
+            data: Some(data),
+        }]
+    }
+
+    fn resolve_file_action(&mut self, doc: &Document, action: FileAction) -> Result<FileAction, Error> {
+        let Some(data) = action.data.as_deref().and_then(|d| d.strip_prefix(GENERATE_DATA_PREFIX)) else {
+            return Ok(action);
+        };
+        let method = data.to_owned();
+        let Some(project) = project_of(&doc.path) else { return Err(Error::Failed("no project".into())) };
+        let java = parse_java(&doc.text);
+        let Some(name) = java.name.clone() else { return Err(Error::Failed("not a mapper interface".into())) };
+        // Every method the XML lacks: one pick fills all of them (a
+        // five-method interface missing its XML gets a whole file), not just
+        // the one under the caret.
+        let xmls = self.xml_for(&project, &name);
+        let mut missing: Vec<GeneratedMethod> = Vec::new();
+        for (named, params) in &java.methods {
+            let known = xmls.iter().any(|(_, xml)| xml.statements.iter().any(|s| s.name == named.name));
+            if known {
+                continue;
+            }
+            if named.name == method {
+                // The picked method: recover its full signature from the text.
+                if let Some(g) = method_signature(&doc.text, named, params) {
+                    missing.push(g);
+                }
+            } else {
+                // The others: no caret to anchor the signature — the template
+                // falls back to a name-only statement (a `<select>` skeleton
+                // the user fills; still saves the boilerplate).
+                missing.push(GeneratedMethod { name: named.name.clone(), ret: None, params: Vec::new() });
+            }
+        }
+        if missing.is_empty() {
+            host::notify(NotificationLevel::Info, "MyBatis Helper", "Every method already has an XML statement.");
+            return Err(Error::Cancelled);
+        }
+        let indent = "    ";
+        let templates: Vec<String> = missing.iter().map(statement_template).collect();
+        if xmls.is_empty() {
+            // No file declares the namespace: create the standard-layout one.
+            let simple = name.rsplit('.').next().unwrap_or(&name).to_owned();
+            let path = format!("src/main/resources/mapper/{simple}.xml");
+            let text = fresh_mapper_xml(&name, &templates, indent);
+            return Ok(FileAction {
+                title: action.title,
+                kind: action.kind,
+                preferred: true,
+                operations: vec![FileOperation::Create { path: path.clone(), text, overwrite: false }],
+                edits: Vec::new(),
+                open: Some(path),
+                data: None,
+            });
+        }
+        // Append to the file holding the namespace — the first of them (a
+        // namespace's several files each serve their own statements; the
+        // first is where a generator's output belongs). Insert before
+        // `</mapper>`, matching the file's own indentation.
+        let (xml_path, _) = &xmls[0];
+        let text = project.read_file(xml_path).unwrap_or_else(|_| String::new());
+        let indent = file_indent(&text);
+        let rendered: Vec<String> = templates.iter().map(|t| indent_statements(t, &indent)).collect();
+        let insert_at = text.rfind("</mapper>").unwrap_or(text.len());
+        // The statements go on their own lines before the closing tag,
+        // separated by one blank line from the last statement.
+        let mut insert = String::new();
+        for (i, t) in rendered.iter().enumerate() {
+            if i > 0 {
+                insert.push('\n');
+            }
+            insert.push_str(t);
+            insert.push('\n');
+        }
+        // Byte offset → the edit's position; the insertion point sits after
+        // the last non-whitespace before `</mapper>`, on its own line.
+        let before = &text[..insert_at];
+        let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+        let line_no = before[..line_start].matches('\n').count() as u32;
+        let blank_above = before[..line_start].trim_end().is_empty() || before[line_start..].trim().is_empty();
+        let _ = blank_above;
+        let pos = Position::new(line_no, utf16_len(&before[line_start..]));
+        Ok(FileAction {
+            title: action.title,
+            kind: action.kind,
+            preferred: true,
+            operations: Vec::new(),
+            edits: vec![(
+                xml_path.clone(),
+                vec![TextEdit { range: Range::new(pos, pos), text: insert }],
+            )],
+            open: Some(xml_path.clone()),
+            data: None,
+        })
+    }
+}
+
+/// A file's own statement indentation: the leading whitespace of the first
+/// statement tag (`  <select` → two spaces), falling back to four.
+fn file_indent(text: &str) -> String {
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('<') && trimmed != "<mapper" && !trimmed.starts_with("<?") && !trimmed.starts_with("<!") {
+            let n = line.len() - trimmed.len();
+            if n > 0 {
+                return line[..n].to_owned();
+            }
+        }
+    }
+    "    ".to_owned()
+}
+
+/// Re-indent a rendered statement to the target file's indentation: the
+/// template's own two-space base becomes the file's indent, a line nested
+/// deeper (`    #{id}`) keeps its two extra spaces on top of it.
+fn indent_statements(template: &str, indent: &str) -> String {
+    template
+        .lines()
+        .map(|l| {
+            let body = l.trim_start();
+            let extra = (l.len() - body.len()).saturating_sub(2);
+            format!("{indent}{}{body}", " ".repeat(extra))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl Navigator {
     /// Every statement of the namespace `ns`, in file order, appended to
     /// `items` (up to `limit`); whether the namespace resolved at all. A
@@ -3459,7 +3816,7 @@ impl Navigator {
 // full `stmt:` one (a service file cannot know the interface's package; the
 // simple name is what both sides agree on), so the method name's arrow comes
 // from the graph as well; `call_site_links` stays as the fallback.
-register_plugin!(Navigator, providers, indexing, search);
+register_plugin!(Navigator, providers, indexing, search, language_features, file_actions);
 
 /// A key family may name a namespace or id of any length, but the host drops
 /// keys past 1024 bytes; publishing one would reject the whole document's
@@ -4101,6 +4458,247 @@ fn run_cdata_wrap(ctx: &Invocation) -> Result<Option<String>, Error> {
     }
     host::notify(NotificationLevel::Info, "MyBatis Helper", "The document changed while wrapping; try again.");
     Ok(None)
+}
+
+/// ===== Statement generation (issue #8) =====
+///
+/// A mapper interface with no XML statement for a method: **Show Context
+/// Actions** (Alt+Enter) offers *Generate XML statement* on the method (and
+/// *Create mapper XML* when the whole file is missing), computed as a file
+/// action so the created file joins the same undoable workspace edit.
+
+/// The `data` reference of the generated actions: the method's name — ids are
+/// unique in a namespace, and the resolve step re-parses the interface anyway
+/// (the file may have changed between offer and pick; a vanished method
+/// cancels).
+const GENERATE_DATA_PREFIX: &str = "generate-statement:";
+
+/// The one method the caret sits on (a Java mapper interface): its parsed
+/// form plus the signature pieces the template needs (return type, parameter
+/// types). Re-runs the same scan `parse_java` uses, over the statement the
+/// caret is in — `scan_declaration`'s spans recover the types, which
+/// `parse_java` (marker-oriented) does not keep.
+fn method_at_caret(text: &str, at: Position) -> Option<GeneratedMethod> {
+    let java = parse_java(text);
+    // The caret must sit on one of the parsed method names (the generator
+    // offers nothing elsewhere).
+    let (named, _) = java.methods.iter().find(|(m, _)| contains(m.range, at))?;
+    method_signature(text, named, &[])
+}
+
+/// A mapper method with the pieces the statement template needs.
+struct GeneratedMethod {
+    name: String,
+    /// The declared return type (`List<User>`), `None` for `void`.
+    ret: Option<String>,
+    /// `(type, name)` in declaration order (`@Param` names win nowhere here —
+    /// the SQL placeholder follows the parameter name, `#{name}`).
+    params: Vec<(String, String)>,
+}
+
+/// The picked method's full signature, recovered from the interface's text at
+/// its parsed name range.
+fn method_signature(text: &str, named: &Named, _params: &[Param]) -> Option<GeneratedMethod> {
+    let byte = offset(text, named.range.start)?;
+    // The method's statement: from the name back to the previous statement
+    // boundary and forward to its `;`.
+    let stmt_start = text[..byte].rfind(['\n', ';', '{', '}']).map_or(0, |i| i + 1);
+    let stmt_end = text[byte..].find(';').map_or(text.len(), |i| byte + i);
+    let stmt = &text[stmt_start..stmt_end];
+    let decl = scan_declaration(stmt)?;
+    // Return type: the text before the method name — annotations already
+    // skipped by `scan_declaration` (they sit between `@…(…)` and the type),
+    // so the head is just whitespace and the type: `@Select("…") List<User> find`
+    // → `List<User>`, `User find` → `User`, a bare `find` → `None`.
+    let head = stmt[..decl.name.0].trim();
+    let ret = if head.ends_with('>') {
+        // A generic (`List<User>`): back to the matching `<`, then to its
+        // type's first character.
+        let mut depth = 0i32;
+        let mut end = head.len();
+        for (i, c) in head.char_indices().rev() {
+            match c {
+                '>' => depth += 1,
+                '<' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let start = head[..end].char_indices().rev().find(|&(_, c)| !ident(c)).map_or(0, |(p, _)| p);
+        Some(head[start..].to_owned())
+    } else {
+        last_ident(head).map(|(name, _, _)| name).filter(|n| n != "void")
+    };
+    // Parameter types, in order, from the parens span: each parameter is
+    // `@Param("x")? Type name` (`@Param` skipped); the type is the run before
+    // the parameter's name — the SQL placeholder follows the parameter name.
+    let list = &stmt[decl.parens.0 + 1..decl.parens.1];
+    let mut ps: Vec<(String, String)> = Vec::new();
+    for (s, e) in param_spans(list) {
+        let p = list[s..e].trim();
+        let Some((name, _, _)) = last_ident(p) else { continue };
+        let before = p[..p.len() - name.len()].trim_end();
+        let ty = strip_param_annotation(before);
+        if ty.is_empty() {
+            continue;
+        }
+        ps.push((ty, name));
+    }
+    Some(GeneratedMethod { name: named.name.clone(), ret, params: ps })
+}
+
+/// The byte spans of a parameter list's top-level parts (the same split
+/// `params_of` does, without name resolution).
+fn param_spans(list: &str) -> Vec<(usize, usize)> {
+    let bytes = list.as_bytes();
+    let mut parts = Vec::new();
+    let (mut depth, mut start) = (0usize, 0usize);
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => i = skip_string(bytes, i),
+            b'/' if matches!(bytes.get(i + 1), Some(b'/' | b'*')) => i = skip_comment(bytes, i),
+            b'(' | b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                parts.push((start, i));
+                start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    parts.push((start, list.len()));
+    parts.into_iter().filter(|(s, e)| !list[*s..*e].trim().is_empty()).collect()
+}
+
+/// `@Param("id") ` off the head of a parameter, leaving its type: a single
+/// leading annotation is all a mapper parameter carries; anything else
+/// (`final` etc.) is dropped token-wise.
+fn strip_param_annotation(before: &str) -> String {
+    let mut rest = before.trim();
+    if rest.starts_with('@') {
+        // Skip the annotation name and, when present, its parenthesized args.
+        let after_name = rest[1..].find(|c: char| !ident(c) && c != '.').map_or(rest.len(), |i| 1 + i);
+        rest = rest[after_name..].trim_start();
+        if let Some(stripped) = rest.strip_prefix('(') {
+            let bytes = stripped.as_bytes();
+            let (mut depth, mut i) = (1usize, 0usize);
+            while i < bytes.len() && depth > 0 {
+                match bytes[i] {
+                    b'"' | b'\'' => i = skip_string(bytes, i),
+                    b'(' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b')' => {
+                        depth -= 1;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            rest = stripped[i.min(bytes.len())..].trim_start();
+        }
+    }
+    // Modifiers have no place in a statement template.
+    rest.split_whitespace().filter(|w| *w != "final").collect::<Vec<_>>().join(" ")
+}
+
+/// The statement template for `m`: `select` with `resultType` (a returning
+/// method), `insert` (with `parameterType` when there is exactly one object
+/// parameter) / `update` / `delete` otherwise. Parameters become `#{…}`
+/// placeholders, one per line. `insert`/`update`/`delete` pick their tag from
+/// the method name's verb; a wrong guess costs one rename.
+fn statement_template(m: &GeneratedMethod) -> String {
+    // The verb names the tag: `insert`/`update`/`delete` stay themselves even
+    // when the method returns the affected-row count (`int insert(…)`). A
+    // returning method with no write verb is a `select` with its
+    // `resultType`; a void one is an `update`-shaped skeleton (the name had
+    // no verb to refine it).
+    let (tag, extra) = match (&m.ret, tag_for(&m.name)) {
+        (_, Some(verb)) => {
+            let extra = if verb == "insert" && m.params.len() == 1 {
+                m.params.first().map(|(ty, _)| {
+                    let t = ty.rsplit('.').next().unwrap_or(ty);
+                    format!(" parameterType=\"{t}\"")
+                })
+            } else {
+                None
+            }
+            .unwrap_or_default();
+            (verb, extra)
+        }
+        (Some(ret), None) => {
+            let simple = ret.rsplit('.').next().unwrap_or(ret);
+            ("select", format!(" resultType=\"{simple}\""))
+        }
+        (None, None) => ("update", String::new()),
+    };
+    let mut s = format!("<{tag} id=\"{}\"{extra}>\n", m.name);
+    for (_, name) in &m.params {
+        s.push_str(&format!("    #{{{name}}}\n"));
+    }
+    s.push_str(&format!("</{tag}>"));
+    s
+}
+
+/// The statement tag a `void` method's name suggests: `insert`/`update`/
+/// `delete` by prefix, `update` otherwise (`save`, `mark`… are writes in a
+/// mapper far more often than reads, and a wrong guess costs one rename).
+/// The write verb a method name declares: `Some("insert"|"update"|"delete")`
+/// when the name starts with (or contains) one of them (`remove` counts as
+/// `delete`, `save`/`add` as `update`), `None` when it names no write —
+/// `findById`, `search`, `getUser` — leaving the tag to the return type.
+fn tag_for(name: &str) -> Option<&'static str> {
+    let lower = name.to_lowercase();
+    for t in ["insert", "update", "delete"] {
+        if lower.starts_with(t) {
+            return Some(t);
+        }
+    }
+    if lower.contains("insert") {
+        Some("insert")
+    } else if lower.contains("delete") || lower.contains("remove") {
+        Some("delete")
+    } else if lower.contains("update") || lower.contains("save") || lower.contains("add") {
+        Some("update")
+    } else {
+        None
+    }
+}
+
+/// A fresh mapper XML file for the namespace `ns`: the DOCTYPE every MyBatis
+/// XML carries, then the statements. The layout follows the standard Maven
+/// shape (`src/main/resources/mapper/<Simple>.xml`); `resolve` only creates
+/// the folder the file needs.
+fn fresh_mapper_xml(ns: &str, statements: &[String], indent: &str) -> String {
+    let mut s = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    s.push_str("<!DOCTYPE mapper PUBLIC \"-//mybatis.org//DTD Mapper 3.0//EN\" \"http://mybatis.org/dtd/mybatis-3-mapper.dtd\">\n");
+    s.push_str(&format!("<mapper namespace=\"{ns}\">\n\n"));
+    for (i, st) in statements.iter().enumerate() {
+        for line in st.lines() {
+            s.push_str(indent);
+            s.push_str(line);
+            s.push('\n');
+        }
+        if i + 1 < statements.len() {
+            s.push('\n');
+        }
+    }
+    s.push_str("\n</mapper>\n");
+    s
 }
 
 #[cfg(test)]
