@@ -1,6 +1,6 @@
 id = "allon2.mybatis-helper"
 name = "MyBatis Helper"
-version = "0.7.44-20261225.1656"
+version = "0.7.44"
 description = "Jumps between MyBatis mapper interfaces and their XML statements, resultMaps, sql/include fragments, namespaces or annotation SQL, navigates typed calls (userMapper.findById), types, properties and OGNL expressions inside the XML, completes statement and sql ids and #{parameters}, and navigates statement calls by name (session.selectList(\"ns.id\")) in ordinary classes."
 description-file = "description.md"
 authors = ["allon2"]
