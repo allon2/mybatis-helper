@@ -87,7 +87,9 @@ fn navigates_between_kotlin_and_xml() {
     let mut n = Navigator::default();
     let marker_lines = |markers: Vec<LineMarker>| markers.iter().map(|m| m.line).collect::<Vec<_>>();
     assert_eq!(marker_lines(n.line_markers(&kotlin)), [2, 3]);
-    assert_eq!(marker_lines(n.line_markers(&xml)), [1, 2, 5]);
+    // The XML's arrows: namespace (1), ids (2, 5) — and the `#{id}` / `#{user}`
+    // placeholders' lines (3, 6), each jumping to the Kotlin parameter.
+    assert_eq!(marker_lines(n.line_markers(&xml)), [1, 2, 3, 5, 6]);
 
     // `findById` in Kotlin → the `<select id="findById">` in XML.
     let from_kotlin = n.definition(&kotlin, Position::new(2, 28));
@@ -632,6 +634,85 @@ fn navigates_namespace_result_maps_and_includes() {
     assert_eq!(items.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["baseColumns"]);
 }
 
+/// A bare refid whose `<sql>` lives in *another file of the same namespace*:
+/// the generator's layout (`mapper/Foo.xml` + a hand-written
+/// `mapper/extend/Foo.xml`, its `Base_Column_List` in the base) splits a
+/// namespace over several files, and the extension's includes must follow
+/// (issue #11). The same fall-through serves a bare `resultMap=`/`select=`
+/// whose id the current file lacks.
+#[test]
+fn navigates_a_refid_into_the_namespaces_other_file() {
+    let host = MockHost::install();
+    host.add_file(
+        "src/main/java/com/acme/OrderMapper.java",
+        "package com.acme;\npublic interface OrderMapper {\n}\n",
+    );
+    const BASE: &str = concat!(
+        "<?xml version=\"1.0\"?>\n",
+        "<mapper namespace=\"com.acme.OrderMapper\">\n",
+        "  <sql id=\"Base_Column_List\">id, total</sql>\n",
+        "</mapper>\n"
+    );
+    const EXT: &str = concat!(
+        "<?xml version=\"1.0\"?>\n",
+        "<mapper namespace=\"com.acme.OrderMapper\">\n",
+        "  <select id=\"find\">\n",
+        "    select <include refid=\"Base_Column_List\"/> from orders\n",
+        "  </select>\n",
+        "</mapper>\n"
+    );
+    const BASE_TEXT: &str = BASE;
+    const EXT_TEXT: &str = EXT;
+    host.add_file("src/main/resources/mapper/OrderMapper.xml", BASE);
+    host.add_file("src/main/resources/mapper/extend/OrderMapper.xml", EXT);
+    // The mock keeps only the last handler: this one answers the namespace
+    // lookups with *both* files of the split namespace.
+    host.on_search(move |query, _| {
+        assert!(query.regex && query.include == ["**/*.xml"], "{query:?}");
+        let namespace = query.pattern.split(r#"["']"#).nth(1).unwrap_or_default().replace('\\', "");
+        let mut matches = Vec::new();
+        for (path, text) in [
+            ("src/main/resources/mapper/OrderMapper.xml", BASE_TEXT),
+            ("src/main/resources/mapper/extend/OrderMapper.xml", EXT_TEXT),
+        ] {
+            if let Some(line) = text.lines().position(|l| l.contains(&format!("namespace=\"{namespace}\""))) {
+                matches.push(TextMatch {
+                    location: Location {
+                        path: format!("/project/{path}"),
+                        range: Range::new(Position::new(line as u32, 0), Position::new(line as u32, 0)),
+                    },
+                    line: String::new(),
+                });
+            }
+        }
+        Ok(TextSearch { matches, limit_hit: false })
+    });
+    host.add_file("pom.xml", "<project/>");
+    let mut n = Navigator::default();
+    let ext = doc("/project/src/main/resources/mapper/extend/OrderMapper.xml", "xml", EXT);
+    let base = doc("/project/src/main/resources/mapper/OrderMapper.xml", "xml", BASE);
+
+    // The extension's bare `refid` follows into the base file.
+    let line = EXT.lines().nth(3).unwrap();
+    let col = line.find("Base_Column_List").unwrap() as u32;
+    let got = n.definition(&ext, Position::new(3, col + 2));
+    assert_eq!(got.len(), 1);
+    assert!(got[0].path.ends_with("mapper/OrderMapper.xml"), "{}", got[0].path);
+    assert_eq!(got[0].range.start, Position::new(2, 11));
+
+    // A refid no file of the namespace declares still resolves to nothing.
+    let line = EXT.lines().nth(3).unwrap();
+    let col = line.find("Base_Column_List").unwrap() as u32;
+    let text = EXT.replace("Base_Column_List", "Missing_Columns");
+    let ext2 = doc("/project/src/main/resources/mapper/extend/OrderMapper.xml", "xml", &text);
+    assert!(n.definition(&ext2, Position::new(3, col + 2)).is_empty());
+
+    // The base file's own namespace line still jumps to the interface.
+    let ns = n.definition(&base, Position::new(1, 25));
+    assert_eq!(ns.len(), 1);
+    assert!(ns[0].path.ends_with("OrderMapper.java"));
+}
+
 #[test]
 fn completes_ids_and_parameters() {
     let _host = setup();
@@ -699,6 +780,124 @@ fn completes_annotation_sql_params() {
     // Outside a SQL string there is nothing to complete.
     let plain = n.completion(&doc, Position::new(5, 10), None);
     assert!(plain.is_empty());
+}
+
+const PARAM_JAVA: &str = concat!(
+    "package com.acme;\n",
+    "import org.apache.ibatis.annotations.Param;\n",
+    "public interface UserMapper {\n",
+    "    User load(@Param(\"user\") User u, @Param(\"id\") long id);\n",
+    "    int count(User query);\n",
+    "}\n"
+);
+
+const PARAM_XML: &str = concat!(
+    "<?xml version=\"1.0\"?>\n",                                    // 0
+    "<mapper namespace=\"com.acme.UserMapper\">\n",                 // 1
+    "  <select id=\"load\" parameterType=\"User\">\n",              // 2
+    "    select * from users\n",                                    // 3
+    "    where id = #{id} and name = #{user.name}\n",               // 4
+    "    and nick = #{user.nickname}\n",                            // 5
+    "    and dept = #{user.dept.name}\n",                           // 6
+    "    and st = #{unknown}\n",                                    // 7
+    "  </select>\n",                                                // 8
+    "  <select id=\"count\" parameterType=\"User\">\n",             // 9
+    "    select count(*) from users where name = #{name}\n",        // 10
+    "  </select>\n",                                                // 11
+    "</mapper>\n",                                                  // 12
+);
+
+const PARAM_USER_JAVA: &str = concat!(
+    "package com.acme;\n",
+    "public class User {\n",
+    "    private String name;\n",
+    "    private String nickname;\n",
+    "    private Dept dept;\n",
+    "    public String getName() { return name; }\n",
+    "}\n"
+);
+
+/// `#{…}` in the XML statements' bodies jumps to the method's `@Param` /
+/// parameter; a dotted value's last segment (`#{user.name}`) to the
+/// parameter type's field — the parameter may spell its Java name
+/// differently (`@Param("user") User u`), the SQL name is what matches. A
+/// bare value on a single-PO statement (`parameterType`, no `@Param`) jumps
+/// to the PO's field.
+#[test]
+fn navigates_xml_placeholders_to_params_and_fields() {
+    let host = MockHost::install();
+    host.add_file("src/main/java/com/acme/UserMapper.java", PARAM_JAVA);
+    host.add_file("src/main/java/com/acme/User.java", PARAM_USER_JAVA);
+    add_mapper(&host, "src/main/resources/mapper/UserMapper.xml", PARAM_XML);
+    host.add_file("pom.xml", "<project/>");
+    let mut n = Navigator::default();
+    let xml = doc("/project/src/main/resources/mapper/UserMapper.xml", "xml", PARAM_XML);
+    let java = parse_java(PARAM_JAVA);
+
+    // The bare `#{id}` on line 4 → the `@Param("id") long id` parameter.
+    let line = PARAM_XML.lines().nth(4).unwrap();
+    let col = line.find("#{id}").unwrap() as u32 + 3;
+    let got = n.definition(&xml, Position::new(4, col));
+    let want = java.methods[0].1.iter().find(|p| p.name == "id").unwrap().range;
+    assert_eq!(got, vec![Location { path: "/project/src/main/java/com/acme/UserMapper.java".into(), range: want }]);
+
+    // The dotted `#{user.name}` on the same line → the `User` class's
+    // `name` field; the link sits on `name`, not the whole placeholder.
+    let col = line.find("#{user.name}").unwrap() as u32 + 9;
+    let got = n.definition(&xml, Position::new(4, col));
+    assert_eq!(got.len(), 1);
+    assert!(got[0].path.ends_with("User.java"), "{}", got[0].path);
+    assert_eq!(got[0].range, Range::new(Position::new(2, 19), Position::new(2, 23)));
+
+    // The getter-only property `nickname` resolves to `getNickname`... none
+    // written here — `nickname` is a plain field, found by name.
+    let line5 = PARAM_XML.lines().nth(5).unwrap();
+    let col = line5.find("#{user.nickname}").unwrap() as u32 + 13;
+    let got = n.definition(&xml, Position::new(5, col));
+    assert_eq!(got.len(), 1);
+    assert!(got[0].path.ends_with("User.java"));
+
+    // A three-segment path (`user.dept.name`) resolves its last segment
+    // against the parameter type as written (no member-type walk): `dept`
+    // is not a field of `User` spelled so — nothing (the interactive path
+    // stays two-segment; three segments lose nothing already navigable).
+    let line6 = PARAM_XML.lines().nth(6).unwrap();
+    let col = line6.find("#{user.dept.name}").unwrap() as u32 + 13;
+    let got = n.definition(&xml, Position::new(6, col));
+    assert!(got.is_empty(), "{got:?}");
+
+    // A value no parameter carries and the parameter type has no field of:
+    // nothing (the placeholder is inert, like before this feature).
+    let line7 = PARAM_XML.lines().nth(7).unwrap();
+    let col = line7.find("#{unknown}").unwrap() as u32 + 3;
+    assert!(n.definition(&xml, Position::new(7, col)).is_empty());
+
+    // A bare value on the single-PO statement (`count(User query)`, no
+    // `@Param`): the `User` class's `name` field — the parameter's own name
+    // is `query`, so the value falls to the `parameterType`.
+    let line10 = PARAM_XML.lines().nth(10).unwrap();
+    let col = line10.find("#{name}").unwrap() as u32 + 3;
+    let got = n.definition(&xml, Position::new(10, col));
+    assert_eq!(got.len(), 1);
+    assert!(got[0].path.ends_with("User.java"), "{}", got[0].path);
+}
+
+/// The background index publishes the same jumps for the placeholders the
+/// host's graph can resolve: a bare value under the statement's
+/// `parameterType` (`prop:User.name#`), defined by the class's members.
+#[test]
+fn indexes_xml_placeholders() {
+    let _host = MockHost::install();
+    let mut n = Navigator::default();
+    let edges = n.index(&indexed("/project/src/main/resources/mapper/UserMapper.xml", PARAM_XML));
+    let (defs, refs, markers) = keys(&edges);
+    assert_eq!(
+        refs,
+        ["prop:User.id#", "prop:User.name#", "prop:User.unknown#", "type:User#"],
+        "the bare values reference the parameterType's property; the dotted ones publish nothing (their type needs file I/O)"
+    );
+    assert!(defs.iter().any(|k| k == "tstmt:UserMapper.load#"), "the statements' own keys are unchanged");
+    let _ = markers;
 }
 
 const RESULT_JAVA: &str = concat!(
@@ -1223,7 +1422,13 @@ fn navigates_result_map_refs() {
     let markers = n.line_markers(&xml);
     assert_eq!(
         markers.iter().map(|m| (m.line, m.tooltip.as_str())).collect::<Vec<_>>(),
-        [(1, "Go to interface UserMapper"), (6, "Go to UserMapper.findById()"), (6, "Go to resultMap userMap")]
+        [
+            (1, "Go to interface UserMapper"),
+            (6, "Go to UserMapper.findById()"),
+            (6, "Go to resultMap userMap"),
+            (7, "Go to findById(id)"),
+        ],
+        "the `#{{id}}` on line 7 jumps to the method's parameter"
     );
 }
 
@@ -3024,7 +3229,7 @@ fn opening_the_xml_seeds_the_index_for_the_java_side() {
     // The user opens the mapper XML (differently named, so a file-name glob
     // would not find it either — the record is what carries it).
     let xml = doc("/project/src/main/resources/sql/users.xml", "xml", XML);
-    assert_eq!(n.line_markers(&xml).iter().map(|m| m.line).collect::<Vec<_>>(), [1, 2, 5]);
+    assert_eq!(n.line_markers(&xml).iter().map(|m| m.line).collect::<Vec<_>>(), [1, 2, 3, 5, 6], "lines 3 and 6 are the `#{{…}}` placeholders");
     // Back to the Java tab: the arrows are there now, without a search.
     let markers = n.line_markers(&java);
     assert_eq!(markers.iter().map(|m| m.line).collect::<Vec<_>>(), [5, 7]);

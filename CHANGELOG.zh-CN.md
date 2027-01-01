@@ -1,10 +1,12 @@
 # 更新日志
 
-## 0.7.43(未发布)
+## 0.7.44
 
+- **`<include refid>` 能找到同命名空间其它文件里的片段(issue #11)** — 命名空间拆成 `mapper/Foo.xml` 加手写 `mapper/extend/Foo.xml`(generator 的落地方式)时,generator 生成的 `Base_Column_List` `<sql>` 在基础文件里,扩展文件里的 `<include refid="Base_Column_List"/>` 之前跳不过去:裸 refid 只在发起 include 的文件里找。现在裸 `refid`/`resultMap`/`extends`/`select` 的 id 在当前文件找不到时,会继续在同命名空间的其它文件里找(查找照常缓存),跳到片段所在处。同样的兜底适用于 id 在命名空间其它文件里的裸 `resultMap=` 和嵌套 `select=`。
+- **mapper XML 里的 `#{…}` 可以跳到参数和字段(issue #10)** — 语句体里的占位符现在可导航:`#{id}` 跳到 mapper 方法的 `@Param("id")`/参数,点路径 `#{user.name}` 跳到 `User` 类(参数 `user` 的类型)的 `name` 字段,`parameterType` 语句上的裸值(`count(User query)` → `#{name}`)跳到 PO 的字段。每个占位符所在行也会出现边栏箭头,与语句 id、`property=` 引用一致。三段及以上的点路径不解析(中间段的类型需要成员类型回溯),宁可没有也不跳错字段;解析不了的值保持原样。
 - **IDE 启动后箭头更快恢复(issue #7)** — IDE 刚启动时宿主的文件索引还在构建,此时打开的 mapper 接口可能随后 30 秒都没有箭头:namespace 查找失败一次("索引未就绪"),失败被当作"确实没有"缓存,窗口期内每次重试都被缓存挡回。现在失败或被取消的 namespace 搜索是*不确定* miss,完全不入缓存——下一次编辑器调用立即重试,宿主能回答的那一刻箭头就出现。真正查实的 miss(搜索正常返回且各处都没有该 namespace)仍缓存,但从 30 秒缩短到 8 秒;mapper XML 新建或变更(git pull、generator)会立即清掉本项目的缓存 miss,不等 TTL 过期。
 - **打开 mapper XML 立刻修好 Java 侧** — 刚打开或解析过的 mapper XML(读出 `namespace`)会把自身登记进 namespace 索引,之前 miss 过该 namespace 的 Java mapper 在下一次编辑器调用就拿到箭头,无需任何查找。登记并入已有条目(拆成 `mapper/` + `mapper/extend/` 的命名空间保留全部文件),且与所有索引条目一样持久化,下次会话开局即有。这正是 issue #7 报告者自己找到的"先打开 XML"工作法,现在变成自动且持久的行为。
-- **查找可诊断** — namespace 查找写入 IDE 日志(debug 级):`namespace … -> N file(s)`、`no mapper XML for … (proven miss…)`、`namespace search failed, will retry: …`,再遇"没有箭头"的报告,拉日志 grep 即可定位,不用猜。
+- **查找可诊断** — namespace 查找写入 IDE 日志,**info 级**(0.7.44 起):`namespace … -> N file(s)`、`no mapper XML for … (proven miss…)`、`namespace search failed, will retry: …`,再遇"没有箭头"的报告,拉日志 grep 即可定位,不用猜——最初发的是 debug 级,根本进不了日志文件,issue #7 前两轮各浪费一天就浪费在这里。插件启动时也会写一条 info 日志(`activate: mybatis-helper starting …`),"插件到底激活没有"——这类报告的第一个问题——从此看日志就能回答(权限待确认、项目不受信、宿主过旧装不上,都表现为没有这一行)。README 新增双语*排障:接口/方法没有箭头*一节,按命中率排出全部原因,包括最新发现的那个:根仓库 `.gitignore` 盖住嵌套子 git 仓库(`/zla**/`),宿主文件发现层把子仓库全部源码当"不存在",依赖文件发现的跳转插件一损俱损(用户侧解法:子仓库开为项目或 gitlink 化;宿主侧改进在上游 openidea#14456)。
 - **基于插件 API 1.26 构建** — 插件改用 1.26 SDK 构建(engines `^1.26`),要求 OpenIDEA 0.1.63 及以上;打开或新建 mapper XML 后的即时重问走 `project.refresh_line_markers`(API 1.24)且不带 path,让项目里所有 Java/Kotlin 编辑器都重问 provider(带 path 的刷新只会到达显示那个 XML 文件的编辑器,永远到不了拿着旧空答案的 mapper 接口标签页)。老版本宿主直接装不上,而不是装上后静默缺功能。
 
 ## 0.7.42

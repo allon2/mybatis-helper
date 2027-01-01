@@ -174,6 +174,17 @@ pub struct MapperXml {
     /// `ognl_refs` — parallel lengths; `None` when no enclosing tag named a
     /// type.
     pub ognl_owners: Vec<Option<String>>,
+    /// `#{…}` / `${…}` placeholders in the bodies of the file's statements:
+    /// one entry per match (the whole `#{…}`, closing brace included). A
+    /// dotted value (`#{user.name}`) resolves by segments — the first to the
+    /// method's `@Param`/parameter, the rest toward the parameter type's
+    /// fields (the interactive path walks them; the index publishes the
+    /// whole placeholder under the first segment's `prop:` key).
+    pub sql_param_refs: Vec<Named>,
+    /// The enclosing statement's parameter type for each entry of
+    /// `sql_param_refs` — parallel lengths; `None` when the statement named
+    /// no type (`parameterType` absent and no enclosing resultMap).
+    pub sql_param_owners: Vec<Option<String>>,
 }
 
 /// Which id list an `anchor_target` reference names: `<resultMap id>`,
@@ -346,6 +357,39 @@ pub fn parse_xml(text: &str) -> MapperXml {
             if let Some(t) = named("resultType").or_else(|| named("parameterType")) {
                 out.type_refs.push(t.clone());
                 owner = Some(t.name);
+            }
+            // The statement's body holds the `#{…}` / `${…}` placeholders: from
+            // the opening tag's `>` to its closing `</name>`. A nested tag
+            // (`<if test>…</if>`, `<where>`, a CDATA section) stays inside the
+            // span — dynamic SQL is part of the statement, and its placeholders
+            // bind to the same parameters. Each placeholder's owner is the
+            // statement's parameter type (the `parameterType`/`resultMap`-fed
+            // `owner`), so a dotted value's segments resolve against it.
+            //
+            // `tag_end` is the absolute position of the tag's `>` (or of the
+            // next `<` when the tag never closes): the body begins at
+            // `tag_end + 1`, but only when the tag really ended — a scan
+            // across an unclosed tag would run into a later statement's
+            // placeholders.
+            if tag_end < text.len() && text.as_bytes()[tag_end] == b'>' {
+                let body_start = tag_end + 1;
+                if let Some(open) = text[body_start..].find(&format!("</{name}>")) {
+                    let body = &text[body_start..body_start + open];
+                    // The body's placeholders bind to the statement's *own*
+                    // `parameterType` — never the ambient owner (a previous
+                    // statement's type or the enclosing resultMap's): an
+                    // insert with no parameterType takes its values from the
+                    // interface method's parameters, and publishing the stale
+                    // type's keys would only add dead anchors.
+                    let body_owner = named("parameterType").map(|t| t.name);
+                    for (value, ps, pe) in sql_params(body) {
+                        out.sql_param_refs.push(Named {
+                            name: value,
+                            range: positions.range(body_start + ps, body_start + pe),
+                        });
+                        out.sql_param_owners.push(body_owner.clone());
+                    }
+                }
             }
         } else if name == "resultMap" {
             if let Some(id) = named("id") {
@@ -2359,7 +2403,11 @@ impl Navigator {
                 }
                 Err(e) => {
                     proven_miss = false;
-                    host::log(LogLevel::Debug, &format!("namespace search failed, will retry: {namespace}: {e}"));
+                    // Info: the search could not run — this miss proves
+                    // nothing, and it is the line that tells a broken host
+                    // index (issue #7's "index not ready") apart from a
+                    // namespace that is really nowhere.
+                    host::log(LogLevel::Info, &format!("namespace search failed, will retry: {namespace}: {e}"));
                 }
             }
         }
@@ -2387,7 +2435,14 @@ impl Navigator {
         }
         if hit.is_empty() {
             if proven_miss {
-                host::log(LogLevel::Debug, &format!("no mapper XML for {namespace} (proven miss, cached {MISS_TTL:?})"));
+                // Info, not debug: the IDE's log file keeps info and above, and
+                // a "no arrows" report is diagnosed from exactly this line —
+                // issue #7's first two rounds lost a day to it being invisible
+                // by default. The proven/uncertain distinction (a proven miss
+                // says the whole project was searched and the namespace is
+                // nowhere; the pair of misses below says the search could not
+                // run) survives in the wording.
+                host::log(LogLevel::Info, &format!("no mapper XML for {namespace} (proven miss, cached {MISS_TTL:?})"));
                 index.insert(namespace.to_owned(), (Instant::now(), None));
             } else {
                 // Uncertain: cache nothing, so the next call retries at once.
@@ -2395,7 +2450,7 @@ impl Navigator {
             }
         } else {
             let paths: Vec<String> = hit.iter().map(|(path, _)| path.clone()).collect();
-            host::log(LogLevel::Debug, &format!("namespace {namespace} -> {} file(s)", paths.len()));
+            host::log(LogLevel::Info, &format!("namespace {namespace} -> {} file(s)", paths.len()));
             index.insert(namespace.to_owned(), (Instant::now(), Some(paths)));
         }
         hit
@@ -2646,7 +2701,29 @@ impl Navigator {
             ids.iter().find(|n| n.name == id).map(|n| Location { path, range: n.range })
         };
         if ns == here_ns {
-            return pick(xml, doc.path.clone());
+            if let Some(hit) = pick(xml, doc.path.clone()) {
+                return Some(hit);
+            }
+            // A bare id missing from this file: the namespace may be split
+            // over several XMLs (the generator's `mapper/Foo.xml` plus a
+            // hand-written `mapper/extend/Foo.xml` — the generator's
+            // `Base_Column_List` `<sql>` lives in the base one, the includes
+            // in the extension), so look into the namespace's other files
+            // before giving up. The index's entry usually holds only the
+            // file that opened or answered last (`remember_xml` records one
+            // file at a time), so the cached answer would miss the fragment
+            // forever: drop the entry and look up afresh — the fresh lookup
+            // discovers every file of the namespace and is written back.
+            if let Ok(root) = project.root()
+                && let Some(index) = self.xml_index.get_mut(&root)
+            {
+                index.remove(here_ns);
+            }
+            return self
+                .xml_for(project, here_ns)
+                .into_iter()
+                .filter(|(path, _)| *path != doc.path)
+                .find_map(|(path, other)| pick(&other, path));
         }
         // Each other mapper is a project search: a file naming thousands of them
         // resolves the first few rather than running out of time.
@@ -2745,6 +2822,91 @@ impl Navigator {
         };
         let hit = members.iter().find(|m| m.name == name)?;
         Some(Location { path, range: hit.range })
+    }
+
+    /// Where one `#{…}` / `${…}` placeholder of a mapper XML jumps: a bare
+    /// value (`#{id}`) to the mapper method's `@Param("id")`/parameter — a
+    /// property of the statement's `parameterType` when no parameter carries
+    /// the name (the single-PO shape); a dotted value's *last* segment
+    /// (`#{user.name}` → `name`) to a property of the first segment's type —
+    /// the parameter `user`'s declared class, its `@Param` annotation
+    /// carrying the SQL name. The first segment keeps its own jump (it is
+    /// the `@Param`/parameter, resolved by the bare-value arm when a
+    /// placeholder names it alone). `owner` is the statement's parameter
+    /// type, when the XML named one; `mapper` is the interface's parse and
+    /// `mapper_text` its file's text (one read per file, shared by every
+    /// placeholder).
+    fn sql_param_link(
+        &mut self,
+        project: &Project,
+        mapper_path: &str,
+        mapper_text: &str,
+        mapper: &MapperInterface,
+        occ: &Named,
+        owner: Option<&str>,
+    ) -> Option<(Named, Location, String)> {
+        if !occ.name.contains('.') {
+            // A bare value: the parameter whose SQL name is the value.
+            for (m, params) in &mapper.methods {
+                if let Some(p) = params.iter().find(|p| p.name == occ.name) {
+                    return Some((
+                        occ.clone(),
+                        Location { path: mapper_path.to_owned(), range: p.range },
+                        format!("{}({})", m.name, p.name),
+                    ));
+                }
+            }
+            // No parameter carries it: a property of the statement's
+            // parameter type (`parameterType="User"`, `#{id}` = the PO's field).
+            let owner = owner?;
+            let target = self.member_for(project, owner, &occ.name)?;
+            return Some((occ.clone(), target, format!("{owner}.{}", occ.name)));
+        }
+        // A dotted path: the first segment names the parameter (or, when
+        // nothing does, the owner type is the value's class — a statement may
+        // write `#{user.name}` where `user` is a property of the
+        // `parameterType`), the last one a property of its class. Exactly two
+        // segments: a longer path (`#{user.dept.name}`) would need the
+        // *member's* type to walk the middle segment — skipped rather than
+        // resolved against the wrong type (a `name` on the parameter class
+        // that belongs to a nested `dept` would jump wrong).
+        if occ.name.matches('.').count() != 1 {
+            return None;
+        }
+        let first = occ.name.split('.').next().unwrap_or_default();
+        let last = occ.name.rsplit('.').next().unwrap_or_default();
+        let ty = self
+            .param_type(mapper, mapper_text, first)
+            .or_else(|| owner.and_then(|o| self.member_for(project, o, first).map(|_| o.to_owned())))
+            .or_else(|| owner.map(str::to_owned))?;
+        // `type_for` resolves the class (cache-served; a miss is one glob),
+        // `member_for` the property inside it. The simple name is what a
+        // dotted/generic type still answers through (the FQN's tail).
+        let simple = ty.rsplit(['.', '<', '>', '?', ',']).find(|s| !s.is_empty()).unwrap_or(&ty).to_owned();
+        let target = self.member_for(project, &simple, last)?;
+        // The link sits on the last segment's own characters: everything
+        // before the final dot is dropped from the placeholder's range.
+        let col = occ.range.start.character + utf16_len(&occ.name[..occ.name.len() - last.len()]);
+        let link = Named {
+            name: last.to_owned(),
+            range: Range::new(Position::new(occ.range.start.line, col), Position::new(occ.range.start.line, col + utf16_len(last))),
+        };
+        Some((link, target, format!("{simple}.{last}")))
+    }
+
+    /// The declared type of the parameter whose SQL name is `name` (the
+    /// `@Param` value, or the bare parameter name): the parameter's range in
+    /// the mapper's text, the type read around it. `@Param("user") User user`
+    /// → `User`; a bare `User user` whose SQL name is `user` → `User`.
+    /// `mapper_text` is the interface file's text, read by the caller (one
+    /// read per file, every placeholder of it shared).
+    fn param_type(&self, mapper: &MapperInterface, mapper_text: &str, name: &str) -> Option<String> {
+        for (_, params) in &mapper.methods {
+            if let Some(p) = params.iter().find(|p| p.name == name) {
+                return param_type_at(mapper_text, p.range.start);
+            }
+        }
+        None
     }
 
     /// Inside `@ResultMap("…")`: the known result-map ids — `@Results(id =
@@ -2870,6 +3032,23 @@ impl Navigator {
                 let start = Position::new(e.range.start.line, e.range.start.character + at as u32);
                 let root = Named { name: seg.clone(), range: Range::new(start, Position::new(start.line, start.character + seg.chars().count() as u32)) };
                 out.push((root, target, format!("{owner}.{seg}")));
+            }
+            // `#{…}` / `${…}` in the statements' bodies: a bare value to the
+            // method's `@Param`/parameter, a dotted value's last segment to
+            // the parameter type's property. The interface is read and parsed
+            // once for the whole file (the parse serves every placeholder); a
+            // mapper interface in Kotlin parses to no Java methods and its
+            // own parse is kept (its params link the same way).
+            if let Some((mapper_path, mapper)) = self.interface_for(&project, &ns.name) {
+                let mapper_text = project.read_file(&mapper_path).unwrap_or_default();
+                let parsed = parse_java(&mapper_text);
+                let mapper = if parsed.methods.is_empty() { mapper } else { parsed };
+                for (occ, owner) in xml.sql_param_refs.iter().zip(&xml.sql_param_owners) {
+                    let Some(link) = self.sql_param_link(&project, &mapper_path, &mapper_text, &mapper, occ, owner.as_deref()) else {
+                        continue;
+                    };
+                    out.push(link);
+                }
             }
             // Nested statement calls (`<association select="ns.other">`) → the
             // other statement's `id`.
@@ -3359,6 +3538,14 @@ impl Plugin for Navigator {
         // The index from the last clean exit, if any (a fresh lookup re-proves
         // each entry by reading the XML, so moved or deleted mappers heal).
         self.load_index();
+        // One info line per start: without it, "is the plugin even running?"
+        // (a no-arrows report's first question) was answerable only from the
+        // debug-level lookup lines, which the IDE's log file drops by default
+        // (issue #7's report could not answer it from the log it had).
+        host::log(
+            LogLevel::Info,
+            "activate: mybatis-helper starting (mapper ↔ XML navigation; namespace lookups log at info)",
+        );
         Ok(())
     }
 
@@ -3976,6 +4163,24 @@ impl Navigator {
             let key = format!("prop:{owner}.{seg}#");
             if fits(&key) && in_doc(range) {
                 out.references.push(IndexAnchor { key, range });
+            }
+        }
+        // `#{…}` / `${…}` in the statements' bodies: a bare value references
+        // the statement's parameter type's property (`parameterType="User"`,
+        // `#{id}` → `prop:User.id#`, defined by the class's fields/getters —
+        // or by a mapper method's own parameter should one ever publish under
+        // the key). A dotted value resolves through the *first* segment's
+        // type, which the index cannot see without file I/O — the interactive
+        // path owns those, and nothing is published for them here (a wrong
+        // key would only add wrong jump targets).
+        for (occ, owner) in xml.sql_param_refs.iter().zip(&xml.sql_param_owners) {
+            let Some(owner) = owner else { continue };
+            if occ.name.contains('.') {
+                continue;
+            }
+            let key = format!("prop:{owner}.{}#", occ.name);
+            if fits(&key) && in_doc(occ.range) {
+                out.references.push(IndexAnchor { key, range: occ.range });
             }
         }
     }
@@ -4614,6 +4819,59 @@ fn strip_param_annotation(before: &str) -> String {
     }
     // Modifiers have no place in a statement template.
     rest.split_whitespace().filter(|w| *w != "final").collect::<Vec<_>>().join(" ")
+}
+
+/// The declared type of the parameter whose SQL name sits at `at` in the
+/// interface's text: the statement back to its boundary (like
+/// `method_signature`), its declaration and parameter spans, the parameter
+/// whose name matches — by the same rule `params_of` names them (`@Param`
+/// value wins, else the parameter's last identifier) — and its type by
+/// [`strip_param_annotation`]. This is the second segment of a dotted
+/// `#{user.name}`'s lookup: the segments after the first resolve against the
+/// parameter type's fields. `None` when the text moved (an edit raced the
+/// parse) or the parameter is untyped.
+fn param_type_at(text: &str, at: Position) -> Option<String> {
+    let byte = offset(text, at)?;
+    // The parameter's own name: the identifier run at the cursor's offset.
+    let end = text[byte..].char_indices().find(|&(_, c)| !ident(c)).map_or(text.len(), |(n, _)| byte + n);
+    let name = &text[byte..end];
+    if name.is_empty() || !name.chars().all(ident) {
+        return None;
+    }
+    // The statement around it, back to the previous boundary and forward to
+    // its `;` (the same recovery `method_signature` does).
+    let stmt_start = text[..byte].rfind(['\n', ';', '{', '}']).map_or(0, |i| i + 1);
+    let stmt_end = text[byte..].find(';').map_or(text.len(), |i| byte + i);
+    let stmt = &text[stmt_start..stmt_end];
+    let decl = scan_declaration(stmt)?;
+    let list = &stmt[decl.parens.0 + 1..decl.parens.1];
+    for (s, e) in param_spans(list) {
+        let p = &list[s..e];
+        // The parameter's SQL name, spelled as `params_of` spells it: the
+        // `@Param("user")` value, or the last identifier. The name at `at` is
+        // one or the other — a match is the parameter's own text either way.
+        let sql_name = match p.find("@Param(\"") {
+            Some(q) => {
+                let name_start = q + 8;
+                p[name_start..].chars().take_while(|&c| c != '"').collect::<String>()
+            }
+            None => last_ident(p).map(|(n, _, _)| n).unwrap_or_default(),
+        };
+        if sql_name != name {
+            continue;
+        }
+        // The declared type: everything before the parameter's *own* last
+        // identifier, `@Param` and friends stripped.
+        let ty_span = last_ident(p).map(|(_, ps, _)| ps).unwrap_or(0);
+        let ty = strip_param_annotation(p[..ty_span].trim_end());
+        if ty.is_empty() {
+            return None;
+        }
+        // The type as spelled (`User`, `List<User>`, a dotted FQN): the
+        // lookup takes its last identifier (`type_for` proves the file).
+        return Some(ty);
+    }
+    None
 }
 
 /// The statement template for `m`: `select` with `resultType` (a returning

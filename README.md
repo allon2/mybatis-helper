@@ -19,7 +19,7 @@
 - **Mapper ↔ XML 双向跳转** — mapper 接口(`com.acme.UserMapper`)与 `<mapper namespace="com.acme.UserMapper">` 的 XML 互相指向:命名空间、方法、语句 id 上都有行号槽箭头和 Go to Definition。接口可以用 Java 或 Kotlin 编写。
 - **Alt+Enter 生成 XML 语句** — mapper 方法没有对应 XML 语句时,光标放在方法上按 Alt+Enter(显示上下文操作),选择 *Generate XML statement*:语句骨架追加到 namespace 解析到的 XML(`</mapper>` 之前,按文件自身缩进);namespace 连文件都没有时新建标准布局的 `src/main/resources/mapper/<接口名>.xml`(DOCTYPE + namespace + 全部缺失方法的语句)并打开。`resultType`/`parameterType` 与 `#{…}` 占位符按方法签名生成(`int insert(…)` 仍是 `<insert>`,单参数 insert 带 `parameterType`,点分类型取简单名)。一次操作补齐全部缺失方法,一个可撤销的 workspace edit。本版支持 Java 接口,Kotlin 随后。
 - **类型化调用直达 XML** — Service 里写 `userMapper.findById(id)` 时,方法名直接跳到 XML 语句的 `id`(行号槽箭头 + Go to Definition),与 MybatisX 相同、不必绕道 `Mapper.java`。接收者的声明类型写在同一文件里(字段、参数或局部变量),Java 与 Kotlin 都支持。更习惯 IDE 原生行为?设置里的 *Ctrl+Click target*(`definitionTarget`)可切换:选 `java` 后 Ctrl+点击跳 mapper 方法声明,XML 语句放到 Go to Implementation(`Ctrl+Alt+点击`)上,XML 侧的语句 id 用 Ctrl+Alt+点击跳回 mapper 方法。两种模式下行号槽箭头都指向 XML 语句。
-- **XML 内部跳转** — `resultType`/`parameterType`/`type`/`javaType`/`ofType` 跳到 Java 类,`property="…"` 跳到字段或 getter,`<association select>`/`<collection select>` 跳到另一条语句,OGNL 表达式的首个标识符(`<if test>`、`<foreach collection>`)跳到参数的属性。JDK/运行时类(`java.util.HashMap`)在项目里没有源码,不产生链接。
+- **XML 内部跳转** — `resultType`/`parameterType`/`type`/`javaType`/`ofType` 跳到 Java 类,`property="…"` 跳到字段或 getter,`<association select>`/`<collection select>` 跳到另一条语句,OGNL 表达式的首个标识符(`<if test>`、`<foreach collection>`)跳到参数的属性,语句体里的 `#{…}`/`${…}` 跳到 `@Param`/方法参数,点路径 `#{user.name}` 跳到参数类型的字段。JDK/运行时类(`java.util.HashMap`)在项目里没有源码,不产生链接。
 - **结果映射** — `@ResultMap` 跳到 `@Results(id)` 或 XML `<resultMap>`;XML 里的 `resultMap=` / `extends` 也能跳。
 - **sql 片段** — `<include refid="…">` 跳到 `<sql id>`,并支持 refid 补全。
 - **注解 SQL** — `@Select` / `@Insert` / `@Update` / `@Delete` 里的 `#{…}` / `${…}` 跳到 `@Param` / 方法参数并支持补全;纯注解 mapper 不需要 XML。
@@ -56,8 +56,23 @@ openidea-plugin link .
 | `callClasses` | `SqlSessionTemplate`、`SqlSession`、`SqlSessionFactory` | 调用所在接收者需匹配的类(或简单名);清空列表则仅按方法名匹配任意接收者 |
 | `definitionTarget` | `xml` | Ctrl+点击(Go to Definition)在 mapper 方法或类型化调用上的去向:`xml` 直接跳 XML 语句;`java` 跳 mapper 方法声明,XML 语句放到 Go to Implementation(`Ctrl+Alt+点击`)上 |
 
+## 排障:接口/方法没有箭头
+
+按命中率排序,逐项排查(issue #7 六天排查的全部结论,已按此整理):
+
+1. **插件是否激活** — 帮助 → 显示日志(或 IDE 日志文件),`grep "activate: mybatis-helper"`:0.7.44 起插件启动会写一条 info 日志;没有这一行,说明插件未激活(权限待确认、项目不受信、宿主过旧装不上),先解决激活,不要怀疑跳转逻辑。
+2. **查找日志说了什么** — 日志文件默认记录 info 及以上,namespace 查找的三条日志(0.7.44 起为 info 级)是判读钥匙:
+   - `namespace … -> N file(s)` — 查找成功,箭头应已出现;
+   - `no mapper XML for … (proven miss…)` — 全项目搜索正常完成且确实没有该 namespace 的 XML:文件不存在,或**被忽略/排除**(见下一条);
+   - `namespace search failed, will retry: …` — 搜索根本没跑成(索引未就绪、任务被取消),插件不缓存这次结果,下一次调用自动重试。
+3. **XML 文件是否被 git 忽略或父仓库 ignore 盖住** — 宿主的文件发现(找文件、全文搜索)按设计跳过 git 忽略的文件。**根仓库的 `.gitignore` 会连坐嵌套的子 git 仓库**:`/zla**/` 这样的一条规则会让五个独立仓库里的全部源码对搜索"不存在"——表现为所有依赖文件发现的跳转插件全部失灵、项目文件统计明显偏少、打开过的文件例外(插件会登记打开过的 mapper XML,不再依赖搜索)。判别:`git check-ignore -v <xml 路径>`;解法:把子仓库作为项目/附加根打开(它自己的 ignore 规则不忽略它自己),或删掉父仓库的该条 ignore 后 `git add` 子目录(gitlink 化)。此布局的宿主侧改进已提上游(openidea#14456)。
+4. **XML 是否在打开的项目根之外** — 查找在打开的项目范围内进行;XML 在根外时,把 XML 所在模块也打开(插件会跨打开的项目查找,但根外的目录扫不到)。
+5. **IDE 刚启动就打开接口?** — 0.7.43 起失败查找不缓存、立即重试,箭头最迟在宿主索引就绪后的第一次编辑器调用出现;若长时间不恢复,回到第 1、2 步看日志。
+6. **日志仍看不出原因** — 开 debug 复现:先完全退出 IDE,从终端 `RUST_LOG="info,ide_plugin=debug" <openidea 可执行文件> <项目路径>` 启动,复现"重启 → 打开 mapper 接口 → 打开 XML",再导出**覆盖完整过程**的日志。报 issue 时附上这一段。
+
 ## 更新日志(摘要)
 
+- **0.7.44** — `<include refid>`/裸 `resultMap=`/`extends=`/`select=` 的 id 在同命名空间其它文件里时也能跳(issue #11,generator 拆分布局的 `Base_Column_List`);mapper XML 语句体里的 `#{…}`/`${…}` 可跳到 `@Param`/参数、点路径跳到参数类型的字段(issue #10),占位符行也有边栏箭头;插件启动写 info 日志(`activate: mybatis-helper`),namespace 查找的三条日志提为 info 级——"没有箭头"的排查不再依赖 debug 日志(新增排障节,含嵌套仓库被父仓库 ignore 的判别与解法)。
 - **0.7.43** — IDE 启动后箭头更快恢复(issue #7):失败或被取消的 namespace 查找不入缓存、下次调用立即重试,查实的 miss 缓存缩短到 8 秒,XML 新建/变更立即清缓存;打开 mapper XML 会把自身登记进索引,miss 过的 Java 侧下一次调用即有箭头且随索引持久化;namespace 查找写 debug 日志。基于插件 API 1.26 构建,要求 OpenIDEA 0.1.63+(刷新调用不带 path,Java 侧标签页即时恢复)。
 - **0.7.42** — Alt+Enter 生成 XML 语句:没有对应语句的 mapper 方法上,显示上下文操作提供 *Generate XML statement*,骨架按签名生成追加到 namespace 的 XML(或新建 mapper XML 并打开),一次可撤销的 workspace edit 补齐全部缺失方法(Java 接口,Kotlin 随后);新增 `definitionTarget` 设置,Ctrl+点击可在 XML 语句(默认)与 mapper 方法声明之间切换,另一种跳转走 Ctrl+Alt+点击(Go to Implementation);*MyBatis 助手* 右键子菜单只在 XML 文件里显示;包裹为 CDATA:右键选中的 SQL 片段,原位包上 `<![CDATA[…]]>`(一次可撤销编辑)。
 - **0.7.4** — 转换为驼峰并复制:右键选中的列名/字段,小驼峰或大驼峰进剪贴板(菜单中文界面);后台索引不再耗尽宿主导航预算(运行时类型调用点不再发布死锚点,成员/声明扫描单遍化);重载方法不再互相跳转(行槽箭头走仅 XML 侧的 `xstmt:` key)。
